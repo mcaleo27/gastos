@@ -350,7 +350,7 @@ V.wallet = async () => {
 };
 const walletForm = (w, wallets = []) => {
   const kind = w.kind || S.wk, card = kind === 'card', institution = kind === 'bank' || kind === 'ewallet', credit = isCredit(w);
-  return `<form data-f="savewallet" class="stack">${w.id ? `<input type="hidden" name="id" value="${w.id}">` : ''}<input type="hidden" name="kind" value="${kind}">
+  return `<form data-f="savewallet" class="stack wallet-form">${w.id ? `<input type="hidden" name="id" value="${w.id}">` : ''}<input type="hidden" name="kind" value="${kind}">
   ${field(card ? 'Card nickname' : 'Wallet name', `<input name="name" maxlength="80" placeholder="${card ? 'e.g. Payroll card' : kind === 'bank' ? 'e.g. BDO Savings' : kind === 'ewallet' ? 'e.g. Daily GCash' : 'e.g. Cash on hand'}" value="${esc(w.name || '')}" required>`)}
   ${institution ? field(kind === 'bank' ? 'Bank name' : 'E-wallet provider', `<input name="bank" maxlength="80" placeholder="${kind === 'bank' ? 'e.g. BDO, BPI, Metrobank' : 'e.g. GCash, Maya'}" value="${esc(w.bank || '')}">`) : ''}
   ${field('Description (optional)', `<input name="description" maxlength="200" placeholder="What do you use this wallet for?" value="${esc(w.description || '')}">`)}
@@ -362,11 +362,11 @@ const walletForm = (w, wallets = []) => {
   <button class="btn lg">${w.id ? 'Save changes' : card ? 'Add card' : 'Add wallet'}</button></form>`;
 };
 V.addwallet = async () => {
-  if(S.wk === 'choose' || !S.wk) return { title: 'Add a wallet', sub: 'Choose a wallet type', back: 1, narrow: 1, html: `<div class="card list wallet-types">${[['cash','💵','Cash on Hand','Track money you keep in cash.'],['bank','🏦','Bank Account','Manually track a bank balance.'],['ewallet','📱','E-Wallet','Track GCash, Maya, or another provider.'],['card','💳','Debit or Credit Card','Track card spending and credit owed.']].map(([k,i,n,d])=>`<button class="item" data-go="addwallet" data-wk="${k}"><span class="cat">${i}</span><span class="grow"><b>${n}</b><small>${d}</small></span>${I.next}</button>`).join('')}</div><p class="note">No bank login, PIN, or full account number is needed.</p>` };
+  if(S.wk === 'choose' || !S.wk) return { title: 'Add a wallet', sub: 'Choose a wallet type', back: 1, wide: 1, wallet: 1, html: `<div class="card list wallet-types">${[['cash','💵','Cash on Hand','Track money you keep in cash.'],['bank','🏦','Bank Account','Manually track a bank balance.'],['ewallet','📱','E-Wallet','Track GCash, Maya, or another provider.'],['card','💳','Debit or Credit Card','Track card spending and credit owed.']].map(([k,i,n,d])=>`<button class="item" data-go="addwallet" data-wk="${k}"><span class="cat">${i}</span><span class="grow"><b>${n}</b><small>${d}</small></span>${I.next}</button>`).join('')}</div><p class="note">No bank login, PIN, or full account number is needed.</p>` };
   const wallets=(await api('wallets')).wallets;
-  return { title: `Add ${({cash:'Cash Wallet',bank:'Bank Account',ewallet:'E-Wallet',card:'Card'})[S.wk] || 'Wallet'}`, back: 1, narrow: 1, html: walletForm({}, wallets) };
+  return { title: `Add ${({cash:'Cash Wallet',bank:'Bank Account',ewallet:'E-Wallet',card:'Card'})[S.wk] || 'Wallet'}`, back: 1, wide: 1, wallet: 1, html: walletForm({}, wallets) };
 };
-V.editwallet = async () => ({ title: 'Edit wallet', back: 1, narrow: 1, html: walletForm(await api(`wallets/${S.wid}`)) });
+V.editwallet = async () => ({ title: 'Edit wallet', back: 1, wide: 1, wallet: 1, html: walletForm(await api(`wallets/${S.wid}`)) });
 V.transfer = async () => {
   const {wallets}=await api('wallets'), w=wallets.find(x=>String(x.id)===String(S.wid)), others=wallets.filter(x=>x.id!==w?.id);
   if(!w||!others.length)return {title:'Transfer money',back:1,narrow:1,html:`<div class="card">${empty('↔️','Add another wallet','Transfers move money between your own active wallets.')}</div>`};
@@ -528,7 +528,7 @@ async function render() {
     const back = v.back || (!v.nav && S.stack.length);
     app.className = v.bare ? 'bare' : v.nav ? 'withnav' : '';
     app.innerHTML = v.bare ? `<main class="bare">${v.html}</main>` : (v.nav ? nav() : '') +
-      `<div class="page ${v.narrow ? 'narrow' : ''} ${v.wide ? 'wide' : ''}"><header class="top">${back ? `<button class="iconbtn" data-back aria-label="Back">${I.back}</button>` : ''}<div class="ttl">${v.sub ? `<small>${v.sub}</small>` : ''}<h1>${v.title}</h1></div>${v.right || ''}</header><main>${v.html}</main></div>`;
+      `<div class="page ${v.narrow ? 'narrow' : ''} ${v.wide ? 'wide' : ''} ${v.wallet ? 'wallet-page' : ''}"><header class="top">${back ? `<button class="iconbtn" data-back aria-label="Back">${I.back}</button>` : ''}<div class="ttl">${v.sub ? `<small>${v.sub}</small>` : ''}<h1>${v.title}</h1></div>${v.right || ''}</header><main>${v.html}</main></div>`;
     app.querySelectorAll('form[data-f="savetx"]').forEach(form=>syncKindPanels(form,form.querySelector('[name=kind]:checked')?.value||'expense'));
     app.querySelectorAll('form[data-f="savewallet"]').forEach(form=>{syncWalletFunding(form,form.querySelector('[data-wallet-funding]')?.value||'existing');const type=form.querySelector('[name=card_type]:checked');if(type)syncWalletCardType(form,type.value);});
     const t = document.createElement('div'); t.innerHTML = v.title || '';
