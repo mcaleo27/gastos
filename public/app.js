@@ -649,7 +649,7 @@ const F = {
   async addgoal(d) { await api('goals', 'POST', d); toast('Goal created'); S.plan = 'goals'; if(document.querySelector('.scrim')){closeSheet();render();}else back(); },
   async savegoal({ id, ...d }) { await api(`goals/${id}`, 'PUT', d); closeSheet(); toast('Goal updated'); render(); },
   async paybill({ id, wallet_id }) { await api(`bills/${id}/pay`, 'POST', { wallet_id }); closeSheet(); toast('Bill marked as paid'); render(); },
-  async savewallet({ id, ...d }) { await api(id ? `wallets/${id}` : 'wallets', id ? 'PUT' : 'POST', d); toast(id ? 'Wallet updated' : 'Wallet added'); back(); },
+  async savewallet({ id, ...d }) { await api(id ? `wallets/${id}` : 'wallets', id ? 'PUT' : 'POST', d); toast(id ? 'Wallet updated' : 'Wallet added'); if (id) back(); else tab('wallets'); },
   async reclassifyopening(d) { await api(`wallets/${d.id}/reclassify-opening`,'POST',d); closeSheet(); toast('Opening funds recorded as income without changing the wallet balance'); render(); },
   async walletadjust(d) { await api(`wallets/${d.id}/adjust`, 'POST', { amount: d.amount, reason: d.reason, date: d.date }); closeSheet(); toast('Balance adjustment saved'); render(); },
   async transfer(d) { const r = await api('wallet-transfers', 'POST', d); toast(r.duplicate ? 'Transfer already recorded' : 'Transfer complete'); back(); },
