@@ -47,8 +47,8 @@ The app generates links at `APP_BASE_URL/?invite=...`. Localhost links only work
 This repository includes a Render Blueprint that creates the Python web app and a PostgreSQL database in Singapore. Render hosts the app and database; Brevo sends email. The Blueprint links the web service to the database automatically and Render's assigned HTTPS URL is used for invitations unless `APP_BASE_URL` is explicitly set (for a custom domain, for example). The included plans are the smallest paid always-on app and PostgreSQL plans; review Render's current costs before syncing the Blueprint. Free PostgreSQL expires after 30 days and should only be used for a throwaway demo. Do not use the app's default SQLite database for deployment: service files may be ephemeral and are not shared across instances.
 
 1. Push this project to a private GitHub repository. Confirm `.env` is ignored and do not commit secrets.
-2. In Render, connect the repository and create a Blueprint from `render.yaml`. Review the displayed web-service and database plans and monthly estimate before applying; this Blueprint provisions both resources.
-3. Enter Brevo's SMTP login, SMTP key, and verified sender address in the Render secret fields. Enter PayMongo credentials and plan IDs only if you intend to enable the payment flow there. Do not copy credentials into this repository or use a Brevo API key as its SMTP password.
+2. In Render, connect the repository and create a Blueprint from `render.yaml`. Review the web service, PostgreSQL database, and scheduled allowance payout job plans and monthly estimate before applying; this Blueprint provisions all three resources.
+3. Enter Brevo's SMTP login, SMTP key, and verified sender address in the Render secret fields. No PayMongo credentials are needed for the Blueprint's simulated checkout. To enable live payments later, add the PayMongo environment values listed in the setup checklist below and change `PAYMENT_MODE` to `live`. Do not copy credentials into this repository or use a Brevo API key as its SMTP password.
 4. After deployment, open `https://<your-app-host>/health`; it should return `{"status":"ok"}`. The web service uses its assigned HTTPS URL for invite links. If adding a custom domain, set `APP_BASE_URL` to that HTTPS origin.
 5. Create an invitation for an email account you can access. Confirm the delivery status is **sent**, check the mailbox, and verify the button opens the deployed app. Sign in or register using the exact invited email to accept it.
 6. Test **Resend** and **Cancel invitation**. Resend rotates the token, so an earlier link stops working.
@@ -56,6 +56,10 @@ This repository includes a Render Blueprint that creates the Python web app and 
 The Blueprint creates a **new, empty** production database; it does not copy local SQLite records. Migrating existing family accounts, profile photos, and financial records uploads that data to Render and should be planned and authorized separately. Do not use the production instance for invented or test financial records.
 
 Render's Flask guide uses Gunicorn for production and its Blueprint supports health checks and secret environment variables. See [Deploy a Flask App on Render](https://render.com/docs/deploy-flask), [Blueprint specification](https://render.com/docs/blueprint-spec), and [Render environment variables](https://render.com/docs/configure-environment-variables).
+
+The scheduled job runs at 00:05 Manila time. It pays due recurring allowances from their configured source wallets. If a wallet is short, that period stays unpaid and the next daily run retries it. The first approved funded request is the initial payment; its recurring schedule starts at the next period. The cron service uses Render's Starter plan and may add to the account's monthly bill.
+
+Money is stored as integer centavos and calculations use decimal amounts. On the first startup after this update, Gastos runs a one-time, transactional migration that converts existing monetary values in the production database. Keep a database backup before deploying this version.
 
 Other suitable options are Railway, Fly.io, or a VPS. Each needs a persistent PostgreSQL database, HTTPS, a production WSGI server, and the same environment variables below. A VPS is more hands-on (you manage TLS, OS updates, process restarts, firewall, and backups). Ngrok is a development tunnel, not a reliable deployment address.
 
@@ -87,7 +91,15 @@ Sign-in, signup, password-reset requests, invitation sends, and outbound email a
 
 Set `TRUST_PROXY_HEADERS=1` only when the app is behind a trusted proxy that sets `X-Forwarded-For` (the Render Blueprint and Procfile do this). Do not enable it on a directly exposed server, because clients could spoof the header and bypass IP limits.
 
-## Premium payments: account setup still required
+## Premium payments: standalone demo and optional PayMongo integration
+
+### Local simulated checkout
+
+Local `.env.example` selects `PAYMENT_MODE=demo`. In this mode, the family owner can walk through the full checkout, choose a simulated GCash, Maya, or card option, and receive a clearly labeled demo receipt. No payment credentials are collected and no money moves. The test-only outcome selector can simulate success, failure, pending, and cancellation; only a successful server-recorded result grants Premium. Family subscriptions and payment history are stored in the database, and demo renewals are manual. An isolated academic demo deployment can explicitly set `PAYMENT_MODE=demo` even when `APP_ENV=production`; that setting must only be used on a deployment intended to demonstrate fictional payments. The failure, pending, and cancellation controls remain hidden outside development/test.
+
+The Render Blueprint sets `PAYMENT_MODE=demo` and does not ask for PayMongo credentials. That is intended for this academic demo and never collects money. Keep demo mode only on deployments used to show fictional payments. To switch a deployment to real payments later, add the PayMongo variables in the hosting dashboard and set `PAYMENT_MODE=live`; live mode never falls back to demo if PayMongo fails. The previous `DEMO_PAYMENTS` setting is supported only as a local compatibility fallback; use `PAYMENT_MODE` for new deployments.
+
+The plans are ₱99 monthly and ₱999 annually (₱189 less than twelve monthly payments). Only the family owner can purchase, cancel, or renew. A cancelled paid plan remains active until its expiration date; family history and data are retained after expiration. Receipts are available from Premium → Manage subscription → Billing history.
 
 You can start with PayMongo test mode while Gastos is still a prototype; test keys are available before full live business verification. For live service, PayMongo's current Subscriptions API supports recurring Visa/Mastercard and Maya payments. Your account needs the underlying method activated, and PayMongo must separately enable Subscriptions. Card subscriptions also require Card Vaulting. Account activation and method eligibility depend on identity/business verification and the payment method requested. See [PayMongo account creation](https://docs.paymongo.com/docs/get-started-create-your-account), [Subscriptions](https://docs.paymongo.com/docs/payment-acceptance-subscriptions), [account capabilities](https://docs.paymongo.com/docs/account-settings-account-capabilities), and [Card Vaulting](https://docs.paymongo.com/docs/payment-acceptance-card-vaulting).
 

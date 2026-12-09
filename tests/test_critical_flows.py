@@ -10,6 +10,7 @@ os.environ["APP_ENV"] = "test"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
 os.environ["SECRET_KEY"] = "gastos-test-secret"
 os.environ["APP_BASE_URL"] = "https://gastos.example.test"
+os.environ["PAYMENT_MODE"] = "live"
 for key in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "SMTP_FROM"):
     os.environ[key] = ""
 
@@ -61,18 +62,138 @@ class CriticalFlowTests(unittest.TestCase):
     def test_new_family_starts_free_and_upgrade_never_grants_premium(self):
         self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
         response = self.client.post("/api/upgrade", headers=self.owner_headers)
-        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.status_code, 410)
         self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
 
-    def test_demo_upgrade_and_downgrade_only_when_demo_payments_enabled(self):
-        with patch.dict(os.environ, {"DEMO_PAYMENTS": "1"}):
-            self.assertEqual(self.client.post("/api/upgrade", headers=self.owner_headers,
-                                              json={"period": "weekly"}).status_code, 400)
-            self.assertEqual(self.client.post("/api/upgrade", headers=self.owner_headers,
-                                              json={"period": "monthly"}).status_code, 200)
+    def test_demo_checkout_records_outcomes_and_only_success_grants_a_term(self):
+        with patch.dict(os.environ, {"PAYMENT_MODE": "demo", "DEMO_PAYMENTS": ""}):
+            self.assertEqual(self.client.post("/api/upgrade", headers=self.owner_headers).status_code, 410)
+            failed = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "annual", "payment_method": "maya", "idempotency_key": "demo-failed-annual",
+            })
+            self.assertEqual(failed.status_code, 200)
+            payment_id = failed.json["payment_id"]
+            repeated = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "annual", "payment_method": "maya", "idempotency_key": "demo-failed-annual",
+            })
+            self.assertEqual(repeated.json["payment_id"], payment_id)
+            self.assertEqual(failed.json["amount"], 999)
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+            failed_result = self.client.post(f"/api/subscriptions/payments/{payment_id}/process",
+                headers=self.owner_headers, json={"outcome": "failed"})
+            self.assertEqual(failed_result.json["payment"]["status"], "failed")
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+
+            waiting = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "monthly", "payment_method": "gcash", "idempotency_key": "demo-pending-monthly",
+            })
+            waiting_id = waiting.json["payment_id"]
+            pending_result = self.client.post(f"/api/subscriptions/payments/{waiting_id}/process",
+                headers=self.owner_headers, json={"outcome": "pending"})
+            self.assertEqual(pending_result.json["payment"]["status"], "pending")
+            resumed = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "monthly", "payment_method": "gcash", "idempotency_key": "demo-resume-monthly",
+            })
+            self.assertEqual(resumed.json["payment_id"], waiting_id)
+            canceled_result = self.client.post(f"/api/subscriptions/payments/{waiting_id}/process",
+                headers=self.owner_headers, json={"outcome": "cancelled"})
+            self.assertEqual(canceled_result.json["payment"]["status"], "cancelled")
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+
+            paid = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "annual", "payment_method": "card", "idempotency_key": "demo-paid-annual",
+            })
+            payment_id = paid.json["payment_id"]
+            success = self.client.post(f"/api/subscriptions/payments/{payment_id}/process",
+                headers=self.owner_headers, json={"outcome": "success"})
+            self.assertEqual(success.status_code, 200)
+            receipt = success.json["payment"]
+            self.assertEqual(receipt["status"], "succeeded")
+            self.assertIn("GST-DEMO-", receipt["reference"])
+            self.assertEqual(date.fromisoformat(receipt["expires_at"]),
+                             gastos.add_subscription_period(date.fromisoformat(receipt["start_date"]), "annual"))
+            replay = self.client.post(f"/api/subscriptions/payments/{payment_id}/process",
+                headers=self.owner_headers, json={"outcome": "failed"})
+            self.assertTrue(replay.json["duplicate"])
             self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "premium")
-            self.assertEqual(self.client.post("/api/downgrade", headers=self.owner_headers).status_code, 200)
-        self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+
+            cancelled = self.client.post("/api/subscriptions/cancel", headers=self.owner_headers)
+            self.assertEqual(cancelled.status_code, 200)
+            self.assertTrue(cancelled.json["active"])
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "premium")
+            with gastos.app.app_context():
+                subscription = gastos.Subscription.query.filter_by(payment_mode="demo", status="cancelled").order_by(gastos.Subscription.id.desc()).first()
+                subscription.expires_at = gastos.app_today()
+                gastos.db.session.commit()
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+            self.assertEqual(self.client.get("/api/export", headers=self.owner_headers).status_code, 403)
+
+    def test_only_family_owner_can_purchase_or_confirm_demo_payment(self):
+        with gastos.app.app_context():
+            family = gastos.Family.query.one()
+            member = gastos.User(name="Member", email="billing-member@example.com",
+                pw=gastos.generate_password_hash("password123"), family_id=family.id, role="Member")
+            gastos.db.session.add(member)
+            gastos.db.session.commit()
+            member_id = member.id
+        member_login = self.client.post("/api/signin", json={"email": "billing-member@example.com", "password": "password123"})
+        member_headers = {"Authorization": f"Bearer {member_login.json['token']}"}
+        with patch.dict(os.environ, {"PAYMENT_MODE": "demo", "DEMO_PAYMENTS": ""}):
+            checkout = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "monthly", "payment_method": "gcash", "idempotency_key": "owner-pending-payment",
+            })
+            self.assertEqual(self.client.post("/api/subscriptions/checkout", headers=member_headers, json={
+                "period": "monthly", "payment_method": "gcash",
+            }).status_code, 403)
+            self.assertEqual(self.client.post(f"/api/subscriptions/payments/{checkout.json['payment_id']}/process",
+                headers=member_headers, json={"outcome": "success"}).status_code, 403)
+
+    def test_explicit_production_demo_mode_works_without_any_paymongo_configuration(self):
+        with patch.dict(os.environ, {
+            "APP_ENV": "production", "SECRET_KEY": "a" * 48,
+            "DATABASE_URL": "postgresql://demo:demo@example.test/gastos",
+            "APP_BASE_URL": "https://gastos.example.test", "PAYMENT_MODE": "demo",
+        }, clear=True):
+            self.assertEqual(gastos.runtime_config()[0], "production")
+        payment_env = {
+            "PAYMENT_MODE": "demo", "DEMO_PAYMENTS": "", "PAYMENT_PROVIDER": "",
+            "PAYMENT_PROVIDER_SECRET": "", "PAYMENT_PUBLIC_KEY": "", "PAYMONGO_WEBHOOK_SECRET": "",
+            "PAYMONGO_PLAN_MONTHLY_ID": "", "PAYMONGO_PLAN_ANNUAL_ID": "",
+        }
+        with patch.dict(os.environ, payment_env, clear=False), patch.object(gastos, "APP_ENV", "production"), \
+                patch("app.paymongo_request", side_effect=AssertionError("Demo mode must not call PayMongo")):
+            status = self.client.get("/api/subscriptions/status", headers=self.owner_headers)
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.json["configured_mode"], "demo")
+            self.assertFalse(status.json["demo_test_outcomes"])
+            self.assertEqual(self.client.get("/api/export", headers=self.owner_headers).status_code, 403)
+
+            cancel_checkout = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "monthly", "payment_method": "maya", "idempotency_key": "hosted-demo-cancel-test",
+            })
+            cancel_id = cancel_checkout.json["payment_id"]
+            canceled = self.client.post(f"/api/subscriptions/payments/{cancel_id}/process",
+                headers=self.owner_headers, json={"outcome": "cancelled"})
+            self.assertEqual(canceled.json["payment"]["status"], "cancelled")
+            self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "free")
+
+            checkout = self.client.post("/api/subscriptions/checkout", headers=self.owner_headers, json={
+                "period": "monthly", "payment_method": "gcash", "idempotency_key": "hosted-demo-no-provider",
+            })
+            self.assertEqual(checkout.status_code, 200)
+            payment_id = checkout.json["payment_id"]
+            failed = self.client.post(f"/api/subscriptions/payments/{payment_id}/process",
+                headers=self.owner_headers, json={"outcome": "failed"})
+            self.assertEqual(failed.status_code, 403)
+            self.assertEqual(self.client.post(f"/api/subscriptions/payments/{payment_id}/process",
+                headers=self.owner_headers, json={"outcome": "success"}).status_code, 200)
+
+            me = self.client.get("/api/me", headers=self.owner_headers)
+            self.assertEqual(me.json["family"]["limit"], 10)
+            self.assertEqual(self.client.get("/api/export", headers=self.owner_headers).status_code, 200)
+            history = self.client.get("/api/subscriptions/payments", headers=self.owner_headers)
+            self.assertEqual(len(history.json), 2)
+            self.assertEqual({row["status"] for row in history.json}, {"succeeded", "cancelled"})
 
     def test_invitation_survives_refresh_resend_rotates_link_and_accepts_once(self):
         created = self.client.post("/api/invite", headers=self.owner_headers, json={"email": "member@example.com"})
@@ -251,6 +372,84 @@ class CriticalFlowTests(unittest.TestCase):
         self.assertEqual(self.client.delete(f"/api/transactions/{tx['id']}", headers=self.owner_headers).status_code, 200)
         self.assertEqual(self.client.get("/api/transactions", headers=self.owner_headers).json, [])
 
+    def test_report_month_year_filters_and_invalid_period(self):
+        today = date.today()
+        previous_year = date(today.year-1, 2, 10)
+        for amount, when in ((100, today.replace(day=1)), (250, previous_year)):
+            self.client.post("/api/transactions",headers=self.owner_headers,json={
+                "kind":"expense","amount":amount,"category":"Food","date":when.isoformat()})
+        chosen=self.client.get(f"/api/reports?month=2&year={today.year-1}",headers=self.owner_headers).json
+        self.assertEqual(chosen["month"]["expense"],250)
+        self.assertEqual(chosen["year"]["expense"],250)
+        self.assertEqual(chosen["selected"],{"year":today.year-1,"month":2})
+        historical_dashboard=self.client.get(f"/api/dashboard?month=2&year={today.year-1}",headers=self.owner_headers).json
+        self.assertEqual(historical_dashboard["expense"],250)
+        self.assertEqual(historical_dashboard["selected"],{"year":today.year-1,"month":2})
+        self.assertEqual(self.client.get("/api/reports?month=13&year=2025",headers=self.owner_headers).status_code,400)
+
+    def test_member_expense_attribution_and_spending_limit_permissions(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"dependent@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Dependent","email":"dependent@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member={"Authorization":f"Bearer {signup.json['token']}"}
+        member_id=self.client.get("/api/me",headers=member).json["id"]
+        self.assertEqual(self.client.post("/api/family/allocations",headers=self.owner_headers,json={"member_id":member_id,"kind":"budget","name":"School allowance","amount":500,"frequency":"weekly","start_date":date.today().isoformat()}).status_code,200)
+        expense=self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"expense","amount":120,"category":"Tuition","note":"School supplies","responsible_id":member_id,"date":date.today().isoformat()})
+        self.assertEqual(expense.status_code,200)
+        overview=self.client.get(f"/api/family/members/{member_id}/financials",headers=self.owner_headers).json
+        self.assertEqual(overview["month"]["spent"],120)
+        limits=self.client.get(f"/api/family/allocations?member_id={member_id}",headers=member).json
+        self.assertEqual((limits[0]["spent"],limits[0]["remaining"]),(120,380))
+        owner_id=self.client.get("/api/me",headers=self.owner_headers).json["id"]
+        self.assertEqual(self.client.get(f"/api/family/members/{owner_id}/financials",headers=member).status_code,403)
+
+    def test_funded_allowance_request_approval_moves_money_without_income_or_expense(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"allowance@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Dependent","email":"allowance@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member={"Authorization":f"Bearer {signup.json['token']}"}
+        owner_wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={"kind":"cash","name":"Family cash","opening_balance":1000}).json["id"]
+        child_wallet=self.client.post("/api/wallets",headers=member,json={"kind":"cash","name":"Allowance wallet","opening_balance":0}).json["id"]
+        denied=self.client.post("/api/family/allowance-requests",headers=member,json={"type":"funded","amount":250,"reason":"Bus fare","target_wallet_id":owner_wallet})
+        self.assertEqual(denied.status_code,403)
+        request=self.client.post("/api/family/allowance-requests",headers=member,json={"type":"funded","amount":250,"reason":"Bus fare","target_wallet_id":child_wallet})
+        self.assertEqual(request.status_code,200)
+        self.assertEqual(self.client.post(f"/api/family/allowance-requests/{request.json['id']}/decision",headers=member,json={"decision":"approve","from_wallet_id":owner_wallet}).status_code,403)
+        approved=self.client.post(f"/api/family/allowance-requests/{request.json['id']}/decision",headers=self.owner_headers,json={"decision":"approve","from_wallet_id":owner_wallet})
+        self.assertEqual(approved.status_code,200)
+        owner_balances=self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]
+        member_balances=self.client.get("/api/wallets",headers=member).json["wallets"]
+        self.assertEqual(next(w["balance"] for w in owner_balances if w["id"]==owner_wallet),750)
+        self.assertEqual(next(w["balance"] for w in member_balances if w["id"]==child_wallet),250)
+        self.assertEqual(self.client.get("/api/dashboard",headers=self.owner_headers).json["income"],0)
+        self.assertEqual(self.client.get("/api/dashboard",headers=self.owner_headers).json["expense"],0)
+        self.assertEqual(self.client.get("/api/wallet-transfers",headers=member).json[0]["to_wallet"],"Allowance wallet")
+
+    def test_transaction_history_date_member_category_filters(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"filter-member@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Filter Member","email":"filter-member@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member_id=self.client.get("/api/me",headers={"Authorization":f"Bearer {signup.json['token']}"}).json["id"]
+        today=date.today(); older=today-timedelta(days=40)
+        for amount,category,who,when in ((10,"Food",member_id,today),(20,"Transport",member_id,today),(30,"Food",None,older)):
+            self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"expense","amount":amount,"category":category,"responsible_id":who,"date":when.isoformat()})
+        filtered=self.client.get(f"/api/transactions?start={today.isoformat()}&member_id={member_id}&category=Food",headers=self.owner_headers)
+        self.assertEqual([(x["amount"],x["category"]) for x in filtered.json],[(10,"Food")])
+        self.assertEqual(self.client.get(f"/api/transactions?start={today.isoformat()}&end={older.isoformat()}",headers=self.owner_headers).status_code,400)
+
+    def test_family_spending_overview_reconciles_shared_and_member_expenses(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"overview-member@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Overview Member","email":"overview-member@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member_id=self.client.get("/api/me",headers={"Authorization":f"Bearer {signup.json['token']}"}).json["id"]
+        when=date.today()
+        self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"expense","amount":75,"category":"School","responsible_id":member_id,"date":when.isoformat()})
+        with gastos.app.app_context():
+            owner=gastos.User.query.filter_by(email="owner@example.com").one()
+            gastos.db.session.add(gastos.Tx(family_id=owner.family_id,user_id=owner.id,responsible_id=None,kind="expense",amount=25,category="Household",note="Shared",date=when,status="approved"))
+            gastos.db.session.commit()
+        overview=self.client.get(f"/api/family/financial-overview?month={when.month}&year={when.year}",headers=self.owner_headers)
+        self.assertEqual(overview.status_code,200)
+        self.assertEqual((overview.json["total"],overview.json["member_total"],overview.json["shared"]),(100,75,25))
+        member_headers={"Authorization":f"Bearer {signup.json['token']}"}
+        self.assertEqual(self.client.get("/api/family/financial-overview",headers=member_headers).status_code,403)
+
     def test_expired_invite_can_be_resent_and_other_family_cannot_see_transactions(self):
         created = self.client.post("/api/invite", headers=self.owner_headers,
                                    json={"email": "expiry-member@example.com"})
@@ -267,8 +466,8 @@ class CriticalFlowTests(unittest.TestCase):
         other = self.client.post("/api/signup", json={"name": "Other", "email": "other-family@example.com", "password": "password123"})
         headers = {"Authorization": f"Bearer {other.json['token']}"}
         self.client.post("/api/family", headers=headers, json={"name": "Different Family"})
-        self.client.post("/api/transactions", headers=self.owner_headers,
-                         json={"kind": "income", "amount": 50, "category": "Allowance"})
+        self.assertEqual(self.client.post("/api/transactions", headers=self.owner_headers,
+                         json={"kind": "income", "amount": 50, "category": "Allowance"}).status_code, 400)
         self.assertEqual(self.client.get("/api/transactions", headers=headers).json, [])
 
     def test_password_reset_uses_single_use_expiring_token_without_email_enumeration(self):
@@ -457,6 +656,54 @@ class CriticalFlowTests(unittest.TestCase):
         self.assertEqual(second.json.get("duplicate"), True)
         self.assertEqual(self.client.get("/api/me", headers=self.owner_headers).json["family"]["plan"], "premium")
 
+    def test_paid_recurring_invoice_extends_live_subscription_from_prior_expiry(self):
+        today = gastos.app_today()
+        old_expiry = today + timedelta(days=10)
+        with gastos.app.app_context():
+            family_id = gastos.Family.query.one().id
+            subscription = gastos.Subscription(family_id=family_id, plan="premium", period="monthly",
+                amount=99, status="active", payment_mode="live", payment_method="card",
+                provider_reference="sub_test_renewal", start_date=today, expires_at=old_expiry)
+            gastos.db.session.add(subscription)
+            gastos.db.session.commit()
+
+        envelope = {"data": {"id": "evt_test_invoice_paid", "attributes": {
+            "type": "subscription.invoice.paid", "livemode": False,
+            "data": {"id": "in_test_1", "attributes": {
+                "resource_id": "sub_test_renewal", "amount": 9900, "currency": "PHP",
+            }},
+        }}}
+        raw = __import__("json").dumps(envelope, separators=(",", ":")).encode()
+        timestamp = str(int(__import__("time").time()))
+        digest = gastos.hmac.new(b"whsec_test_mock", timestamp.encode() + b"." + raw,
+                                 gastos.hashlib.sha256).hexdigest()
+        with patch.dict(os.environ, {
+            "PAYMENT_PROVIDER_SECRET": "sk_test_mock", "PAYMONGO_WEBHOOK_SECRET": "whsec_test_mock",
+            "PAYMENT_MODE": "live",
+        }, clear=False):
+            result = self.client.post("/webhooks/paymongo", data=raw,
+                headers={"Paymongo-Signature": f"t={timestamp},te={digest}"})
+        self.assertEqual(result.status_code, 200)
+        with gastos.app.app_context():
+            subscription = gastos.Subscription.query.filter_by(provider_reference="sub_test_renewal").one()
+            self.assertEqual(subscription.expires_at, gastos.add_subscription_period(old_expiry, "monthly"))
+            payment = gastos.SubscriptionPayment.query.filter_by(subscription_id=subscription.id).one()
+            self.assertEqual((payment.amount, payment.status), (99, "succeeded"))
+
+    def test_checkout_mode_is_server_configuration_not_old_subscription_mode(self):
+        with patch.dict(os.environ, {"PAYMENT_MODE": "live", "DEMO_PAYMENTS": ""}, clear=False):
+            with gastos.app.app_context():
+                family = gastos.Family.query.one()
+                sub = gastos.Subscription(family_id=family.id, plan="premium", period="monthly", amount=99,
+                    status="expired", payment_mode="demo", start_date=gastos.app_today() - timedelta(days=60),
+                    expires_at=gastos.app_today() - timedelta(days=30))
+                gastos.db.session.add(sub)
+                gastos.db.session.commit()
+            status = self.client.get("/api/subscriptions/status", headers=self.owner_headers)
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json["configured_mode"], "live")
+        self.assertEqual(status.json["payment_mode"], "demo")
+
     def test_owner_can_remove_member_without_deleting_account_or_history(self):
         invite = self.client.post("/api/invite", headers=self.owner_headers,
                                   json={"email": "remove-me@example.com"}).json["invitation"]
@@ -513,12 +760,13 @@ class CriticalFlowTests(unittest.TestCase):
         self.assertEqual(balances[debit]["balance"], 3800)
         self.assertEqual(balances[credit]["owed"], 2200)          # 2000 owed + 500 spent - 300 paid
         self.assertEqual(balances[credit]["available"], 27800)
-        self.assertEqual(listing["totals"], {"cash": 850, "debit": 3800, "available": 4650, "owed": 2200})
+        self.assertEqual(listing["totals"], {"cash": 850, "bank": 0, "ewallet": 0,
+                                              "debit": 3800, "available": 4650, "owed": 2200})
         self.assertEqual([w["kind"] for w in listing["wallets"]], ["cash", "card", "card"])
 
         # Adjust sets the balance (or the amount owed) without adding a transaction.
-        self.assertEqual(post(f"/api/wallets/{cash}/adjust", {"amount": 1000}).status_code, 200)
-        self.assertEqual(post(f"/api/wallets/{credit}/adjust", {"amount": 0}).status_code, 200)
+        self.assertEqual(post(f"/api/wallets/{cash}/adjust", {"amount": 1000, "reason": "Cash count", "date": today}).status_code, 200)
+        self.assertEqual(post(f"/api/wallets/{credit}/adjust", {"amount": 0, "reason": "Statement reconciliation", "date": today}).status_code, 200)
         balances = {w["id"]: w for w in self.client.get("/api/wallets", headers=self.owner_headers).json["wallets"]}
         self.assertEqual(balances[cash]["balance"], 1000)
         self.assertEqual(balances[credit]["owed"], 0)
@@ -581,9 +829,201 @@ class CriticalFlowTests(unittest.TestCase):
         self.assertEqual(dash["wallet_totals"]["available"], dash["wallet_totals"]["cash"] + dash["wallet_totals"]["debit"])
         self.assertEqual(self.client.get("/api/dashboard", headers=member).json["wallet_count"], 1)
         self.assertEqual(self.client.delete(f"/api/wallets/{debit}", headers=self.owner_headers).status_code, 200)
+        self.assertNotIn(debit, [w["id"] for w in self.client.get("/api/wallets", headers=self.owner_headers).json["wallets"]])
         rows = self.client.get("/api/transactions", headers=self.owner_headers).json
         self.assertEqual(len(rows), 6)
-        self.assertEqual([r["wallet"] for r in rows if r["amount"] == 1200], [None])
+        with gastos.app.app_context():
+            archived = gastos.db.session.get(gastos.Wallet, debit)
+            linked = gastos.Tx.query.filter_by(wallet_id=debit).one()
+            self.assertTrue(archived.archived)
+            self.assertEqual(linked.amount, 1200)
+
+    def test_bank_and_ewallet_opening_balances_are_not_income(self):
+        bank = self.client.post("/api/wallets", headers=self.owner_headers, json={
+            "kind": "bank", "name": "BDO Savings", "bank": "BDO", "opening_balance": 20000,
+        })
+        ewallet = self.client.post("/api/wallets", headers=self.owner_headers, json={
+            "kind": "ewallet", "name": "Daily GCash", "bank": "GCash", "opening_balance": 1500,
+        })
+        self.assertEqual((bank.status_code, ewallet.status_code), (200, 200))
+        overview = self.client.get("/api/wallets", headers=self.owner_headers).json
+        by_type = {w["kind"]: w for w in overview["wallets"]}
+        self.assertEqual(by_type["bank"]["balance"], 20000)
+        self.assertEqual(by_type["ewallet"]["balance"], 1500)
+        self.assertEqual(overview["totals"]["available"], 21500)
+        self.assertEqual(self.client.get("/api/dashboard", headers=self.owner_headers).json["income"], 0)
+
+    def test_existing_funds_wallet_adds_to_balance_but_not_income_and_expenses_reconcile(self):
+        today=gastos.app_today()
+        wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"cash","name":"Cash","opening_balance":6000,"funding_source":"existing"})
+        wid=wallet.json["id"]
+        self.assertEqual(self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"expense","amount":200,"category":"Food","date":today.isoformat(),"wallet_id":wid}).status_code,200)
+        dash=self.client.get(f"/api/dashboard?month={today.month}&year={today.year}",headers=self.owner_headers).json
+        self.assertEqual((dash["income"],dash["expense"],dash["balance"]),(0,200,-200))
+        self.assertEqual(dash["wallet_totals"]["available"],5800)
+        self.assertEqual((dash["wallet_period"]["beginning_balance"],dash["wallet_period"]["existing_funds_added"],
+                          dash["wallet_period"]["ending_balance"]),(0,6000,5800))
+
+    def test_new_income_initial_wallet_funding_creates_one_income_and_balances_once(self):
+        today=gastos.app_today()
+        wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"bank","name":"Payroll","bank":"BDO","opening_balance":6000,
+            "funding_source":"income","income_category":"Salary","income_source":"Acme payroll",
+            "income_date":today.isoformat(),"income_note":"December salary"})
+        self.assertEqual(wallet.status_code,200,wallet.json)
+        wid=wallet.json["id"]
+        rows=self.client.get("/api/transactions",headers=self.owner_headers).json
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows[0]["kind"],rows[0]["amount"],rows[0]["wallet_id"]),("income",6000,wid))
+        self.assertIn("Acme payroll",rows[0]["note"])
+        self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"expense","amount":200,"category":"Food","date":today.isoformat(),"wallet_id":wid})
+        dash=self.client.get(f"/api/dashboard?month={today.month}&year={today.year}",headers=self.owner_headers).json
+        self.assertEqual((dash["income"],dash["expense"],dash["balance"]),(6000,200,5800))
+        self.assertEqual((dash["wallet_totals"]["available"],dash["wallet_period"]["ending_balance"]),(5800,5800))
+        missing_wallet=self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"income","amount":50,"category":"Gift","date":today.isoformat()})
+        self.assertEqual(missing_wallet.status_code,400)
+
+    def test_income_can_create_destination_wallet_atomically_without_duplicate_amount(self):
+        today=gastos.app_today()
+        response=self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"income","amount":2000,"category":"Business","source":"Weekend orders",
+            "date":today.isoformat(),"wallet_id":"new","new_wallet_kind":"ewallet",
+            "new_wallet_name":"Maya","new_wallet_bank":"Maya"})
+        self.assertEqual(response.status_code,200,response.json)
+        wallets=self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]
+        rows=self.client.get("/api/transactions",headers=self.owner_headers).json
+        self.assertEqual((len(wallets),len(rows),wallets[0]["balance"]),(1,1,2000))
+        self.assertEqual(rows[0]["amount"],2000)
+
+    def test_creating_wallet_from_another_wallet_is_a_transfer_not_income(self):
+        today=gastos.app_today()
+        source=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"bank","name":"Savings","opening_balance":1000}).json["id"]
+        target=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"cash","name":"Spending cash","opening_balance":1000,"funding_source":"transfer",
+            "from_wallet_id":source,"transfer_date":today.isoformat()})
+        self.assertEqual(target.status_code,200,target.json)
+        rows={w["name"]:w["balance"] for w in self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]}
+        self.assertEqual(rows,{"Savings":0,"Spending cash":1000})
+        dash=self.client.get(f"/api/dashboard?month={today.month}&year={today.year}",headers=self.owner_headers).json
+        self.assertEqual((dash["income"],dash["expense"],dash["wallet_totals"]["available"]),(0,0,1000))
+
+    def test_reclassifying_opening_funds_preserves_balance_and_audits_reversal(self):
+        today=gastos.app_today()
+        wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"cash","name":"Cash","opening_balance":6000}).json["id"]
+        self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"expense","amount":200,"category":"Food","date":today.isoformat(),"wallet_id":wallet})
+        before=self.client.get("/api/wallets",headers=self.owner_headers).json["totals"]["available"]
+        corrected=self.client.post(f"/api/wallets/{wallet}/reclassify-opening",headers=self.owner_headers,json={
+            "amount":6000,"category":"Salary","source":"December salary","date":today.isoformat()})
+        self.assertEqual(corrected.status_code,200,corrected.json)
+        self.assertEqual(self.client.get("/api/wallets",headers=self.owner_headers).json["totals"]["available"],before)
+        tx_id=corrected.json["transaction_id"]
+        edited=self.client.put(f"/api/transactions/{tx_id}",headers=self.owner_headers,json={
+            "kind":"income","amount":5000,"category":"Salary","source":"December salary",
+            "note":"Corrected amount","date":today.isoformat(),"wallet_id":wallet})
+        self.assertEqual(edited.status_code,200,edited.json)
+        with gastos.app.app_context():
+            self.assertEqual(gastos.db.session.get(gastos.Wallet,wallet).opening_balance,1000)
+        self.assertEqual(self.client.get("/api/wallets",headers=self.owner_headers).json["totals"]["available"],before)
+        self.assertEqual(self.client.delete(f"/api/transactions/{tx_id}",headers=self.owner_headers).status_code,200)
+        with gastos.app.app_context():
+            self.assertEqual(gastos.db.session.get(gastos.Wallet,wallet).opening_balance,6000)
+            audit=gastos.WalletReclassification.query.filter_by(transaction_id=tx_id).one()
+            self.assertEqual(audit.status,"voided")
+        self.assertEqual(self.client.get("/api/wallets",headers=self.owner_headers).json["totals"]["available"],before)
+
+    def test_dashboard_custom_date_range_changes_flow_but_not_current_wallet_total(self):
+        today=gastos.app_today();wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={
+            "kind":"cash","name":"Cash","opening_balance":1000}).json["id"]
+        self.client.post("/api/transactions",headers=self.owner_headers,json={
+            "kind":"income","amount":300,"category":"Gift","source":"Birthday","wallet_id":wallet,
+            "date":today.isoformat()})
+        current=self.client.get(f"/api/dashboard?period=custom&start={today.isoformat()}&end={today.isoformat()}",headers=self.owner_headers).json
+        empty=self.client.get(f"/api/dashboard?period=custom&start={(today-timedelta(days=2)).isoformat()}&end={(today-timedelta(days=1)).isoformat()}",headers=self.owner_headers).json
+        self.assertEqual((current["income"],current["wallet_totals"]["available"]),(300,1300))
+        self.assertEqual((empty["income"],empty["wallet_totals"]["available"]),(0,1300))
+
+    def test_wallet_transfers_are_atomic_idempotent_and_not_income(self):
+        def post(path, body):
+            return self.client.post(path, headers=self.owner_headers, json=body)
+        source = post("/api/wallets", {"kind":"bank","name":"Savings","bank":"BDO","opening_balance":1000}).json["id"]
+        target = post("/api/wallets", {"kind":"cash","name":"Cash","opening_balance":0}).json["id"]
+        payload = {"from_wallet_id":source,"to_wallet_id":target,"amount":300,"fee":5,
+                   "date":date.today().isoformat(),"request_key":"test-transfer-1"}
+        self.assertEqual(post("/api/wallet-transfers",payload).status_code,200)
+        self.assertEqual(post("/api/wallet-transfers",payload).json["duplicate"],1)
+        self.assertEqual(post("/api/wallet-transfers",{**payload,"request_key":"same-wallet","to_wallet_id":source}).status_code,400)
+        rows=self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]
+        balances={w["id"]:w["balance"] for w in rows}
+        self.assertEqual((balances[source],balances[target]),(695,300))
+        dash=self.client.get("/api/dashboard",headers=self.owner_headers).json
+        self.assertEqual(dash["income"],0)
+        self.assertEqual(dash["expense"],5)
+
+    def test_currency_is_persisted_as_integer_centavos_and_rounds_half_up(self):
+        wallet=self.client.post("/api/wallets",headers=self.owner_headers,json={"kind":"cash","name":"Centavo test","opening_balance":"10.105"})
+        self.assertEqual(wallet.status_code,200)
+        wallet_id=wallet.json["id"]
+        with gastos.app.app_context():
+            stored=gastos.db.session.execute(gastos.db.text("SELECT opening_balance FROM wallet WHERE id=:id"),{"id":wallet_id}).scalar()
+        self.assertEqual(int(stored),1011)
+        self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"income","amount":"0.10","category":"Other","wallet_id":wallet_id})
+        self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"income","amount":"0.20","category":"Other","wallet_id":wallet_id})
+        wallets=self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]
+        balance=next(w["balance"] for w in wallets if w["id"]==wallet_id)
+        self.assertEqual(balance,10.41)
+
+    def test_weekly_funded_allowance_pays_once_per_period(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"weekly-allowance@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Weekly Member","email":"weekly-allowance@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member={"Authorization":f"Bearer {signup.json['token']}"}
+        member_id=self.client.get("/api/me",headers=member).json["id"]
+        source=self.client.post("/api/wallets",headers=self.owner_headers,json={"kind":"cash","name":"Parent cash","opening_balance":1000}).json["id"]
+        target=self.client.post("/api/wallets",headers=member,json={"kind":"cash","name":"Weekly allowance","opening_balance":0}).json["id"]
+        req=self.client.post("/api/family/allowance-requests",headers=member,json={"type":"funded","amount":100,"reason":"Weekly allowance","target_wallet_id":target}).json
+        self.client.post(f"/api/family/allowance-requests/{req['id']}/decision",headers=self.owner_headers,json={"decision":"approve","from_wallet_id":source})
+        today=date.today()
+        created=self.client.post("/api/family/allocations",headers=self.owner_headers,json={"kind":"funded_allowance","request_id":req["id"],"name":"Weekly allowance","amount":100,"frequency":"weekly","start_date":today.isoformat(),"source_wallet_id":source})
+        self.assertEqual(created.status_code,200)
+        duplicate=self.client.post("/api/family/allocations",headers=self.owner_headers,json={"kind":"funded_allowance","request_id":req["id"],"name":"Weekly allowance","amount":100,"frequency":"weekly","start_date":today.isoformat(),"source_wallet_id":source})
+        self.assertEqual((duplicate.status_code,duplicate.json.get("duplicate")),(200,1))
+        def balances():
+            own=self.client.get("/api/wallets",headers=self.owner_headers).json["wallets"]
+            child=self.client.get("/api/wallets",headers=member).json["wallets"]
+            return next(w["balance"] for w in own if w["id"]==source),next(w["balance"] for w in child if w["id"]==target)
+        self.assertEqual(balances(),(900,100))
+        self.client.get("/api/family/allocations?member_id="+str(member_id),headers=self.owner_headers)
+        self.assertEqual(balances(),(900,100))
+        with patch.object(gastos,"app_today",return_value=today+timedelta(days=7)):
+            self.client.get("/api/family/allocations?member_id="+str(member_id),headers=self.owner_headers)
+            self.assertEqual(balances(),(800,200))
+            self.client.get("/api/family/allocations?member_id="+str(member_id),headers=self.owner_headers)
+            self.assertEqual(balances(),(800,200))
+            history=self.client.get(f"/api/family/allocations/{created.json['id']}/history",headers=member)
+            self.assertEqual(len(history.json),2)
+            self.assertTrue(all(x["status"]=="paid" for x in history.json))
+
+    def test_unused_member_budget_rolls_over_with_dated_period_history(self):
+        invite=self.client.post("/api/invite",headers=self.owner_headers,json={"email":"carryover@example.com"}).json["invitation"]
+        signup=self.client.post("/api/signup",json={"name":"Carry Member","email":"carryover@example.com","password":"password123","invite_token":invite["link"].split("invite=",1)[1]})
+        member={"Authorization":f"Bearer {signup.json['token']}"}
+        member_id=self.client.get("/api/me",headers=member).json["id"]
+        today=date.today()
+        self.client.post("/api/family/allocations",headers=self.owner_headers,json={"member_id":member_id,"kind":"budget","name":"Weekly cap","amount":100,"frequency":"weekly","start_date":(today-timedelta(days=7)).isoformat(),"carryover":True})
+        self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"expense","amount":30,"category":"Food","responsible_id":member_id,"date":(today-timedelta(days=1)).isoformat()})
+        self.client.post("/api/transactions",headers=self.owner_headers,json={"kind":"expense","amount":50,"category":"Food","responsible_id":member_id,"date":today.isoformat()})
+        current=self.client.get(f"/api/family/allocations?member_id={member_id}",headers=member).json[0]
+        self.assertEqual((current["amount"],current["spent"],current["remaining"],current["carryover"]),(170,50,120,True))
+        history=self.client.get(f"/api/family/allocations/{current['id']}/history",headers=member).json
+        self.assertEqual(len(history),2)
+        closed=next(p for p in history if p["period_end"]<today.isoformat())
+        self.assertEqual((closed["allocated"],closed["spent"],closed["carryover_in"],closed["remaining"]),(100,30,0,70))
 
     def test_cash_and_debit_wallets_cannot_be_overdrawn_but_credit_cards_can(self):
         def post(path, body):

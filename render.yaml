@@ -30,18 +30,28 @@ services:
         sync: false
       - key: SMTP_FROM_NAME
         value: Gastos
-      - key: PAYMENT_PROVIDER
-        value: paymongo
-      - key: PAYMENT_PROVIDER_SECRET
-        sync: false
-      - key: PAYMENT_PUBLIC_KEY
-        sync: false
-      - key: PAYMONGO_WEBHOOK_SECRET
-        sync: false
-      - key: PAYMONGO_PLAN_MONTHLY_ID
-        sync: false
-      - key: PAYMONGO_PLAN_ANNUAL_ID
-        sync: false
+      - key: PAYMENT_MODE
+        value: demo
+
+  - type: cron
+    name: gastos-allowance-payouts
+    runtime: python
+    region: singapore
+    plan: starter
+    schedule: "5 16 * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: python run_allowance_cron.py
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_BASE_URL
+        value: https://gastos.onrender.com
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: gastos-db
+          property: connectionString
 
 databases:
   - name: gastos-db

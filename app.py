@@ -1,10 +1,14 @@
 import os, csv, io, secrets, hashlib, math, re, smtplib, ssl, html, base64, json, hmac, time, ipaddress
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from email.utils import formataddr
 from functools import wraps
 from flask import Flask, request, jsonify, send_from_directory, Response, g
+from flask.json.provider import DefaultJSONProvider
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import BigInteger, UniqueConstraint
+from sqlalchemy.types import TypeDecorator
 from sqlalchemy.exc import IntegrityError
 from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
@@ -123,7 +127,42 @@ def runtime_config():
 
 
 APP_ENV, secret, url, generated_secret = runtime_config()
+
+CENTAVO = Decimal("0.01")
+ZERO_MONEY = Decimal("0.00")
+
+
+class CentavoAmount(TypeDecorator):
+    """Store currency as whole centavos and expose exact Decimal peso values."""
+    impl = BigInteger
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        try:
+            pesos = Decimal(str(value)).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValueError("Invalid money amount")
+        return int(pesos * 100)
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return (Decimal(str(value)) / 100).quantize(CENTAVO)
+
+
+class GastosJSONProvider(DefaultJSONProvider):
+    @staticmethod
+    def default(value):
+        if isinstance(value, Decimal):
+            return float(value.quantize(CENTAVO, rounding=ROUND_HALF_UP))
+        return DefaultJSONProvider.default(value)
+
+
 app = Flask(__name__, static_folder="public", static_url_path="")
+app.json_provider_class = GastosJSONProvider
+app.json = GastosJSONProvider(app)
 app.config.update(SQLALCHEMY_DATABASE_URI=url,
                   SQLALCHEMY_ENGINE_OPTIONS={"pool_pre_ping": True})
 if generated_secret:
@@ -194,6 +233,7 @@ class Invite(db.Model):
 class Subscription(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     family_id = db.Column(db.Integer, nullable=False, index=True)
+    owner_id = db.Column(db.Integer, index=True)
     plan = db.Column(db.String(20), nullable=False)
     period = db.Column(db.String(20), nullable=False)
     amount = db.Column(db.Integer, nullable=False)
@@ -201,7 +241,29 @@ class Subscription(db.Model):
     provider_reference = db.Column(db.String(200), unique=True)
     payment_intent_id = db.Column(db.String(100), unique=True)
     payment_method = db.Column(db.String(24))
+    start_date = db.Column(db.Date)
+    expires_at = db.Column(db.Date)
+    cancelled_at = db.Column(db.DateTime)
+    renewal_preference = db.Column(db.Boolean, nullable=False, default=False)
+    payment_mode = db.Column(db.String(12), nullable=False, default="live")
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class SubscriptionPayment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    subscription_id = db.Column(db.Integer, db.ForeignKey("subscription.id"), nullable=False, index=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    amount = db.Column(db.Integer, nullable=False)
+    currency = db.Column(db.String(3), nullable=False, default="PHP")
+    payment_method = db.Column(db.String(24), nullable=False)
+    reference = db.Column(db.String(80), nullable=False, unique=True)
+    idempotency_key = db.Column(db.String(100), unique=True)
+    status = db.Column(db.String(20), nullable=False, default="pending")
+    payment_mode = db.Column(db.String(12), nullable=False)
+    paid_at = db.Column(db.DateTime)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class WebhookEvent(db.Model):
@@ -223,7 +285,7 @@ class Account(db.Model):
     family_id = db.Column(db.Integer, index=True, nullable=False)
     name = db.Column(db.String(120), nullable=False)
     kind = db.Column(db.String(30), nullable=False, default="Cash")
-    opening_balance = db.Column(db.Float, nullable=False, default=0)
+    opening_balance = db.Column(CentavoAmount(), nullable=False, default=0)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -233,13 +295,14 @@ class Tx(db.Model):
     user_id = db.Column(db.Integer)
     account_id = db.Column(db.Integer, db.ForeignKey("account.id"), index=True)
     kind = db.Column(db.String(10))  # income | expense
-    amount = db.Column(db.Float)
+    amount = db.Column(CentavoAmount())
     category = db.Column(db.String(60))
     note = db.Column(db.String(200), default="")
     date = db.Column(db.Date, default=app_today)
     status = db.Column(db.String(12), nullable=False, default="approved", server_default="approved")  # approved | pending | rejected
     receipt_data = db.Column(db.Text)
     wallet_id = db.Column(db.Integer, index=True)  # optional: which Cash/Card wallet this money moved through
+    responsible_id = db.Column(db.Integer, index=True)  # person the expense belongs to; user_id remains recorder
 
 
 class Wallet(db.Model):
@@ -252,14 +315,55 @@ class Wallet(db.Model):
     """
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, index=True, nullable=False)
-    kind = db.Column(db.String(10), nullable=False)  # cash | card
+    kind = db.Column(db.String(20), nullable=False)  # cash | bank | ewallet | legacy card
     name = db.Column(db.String(80), nullable=False)
     bank = db.Column(db.String(80))
+    description = db.Column(db.String(200))
+    archived = db.Column(db.Boolean, nullable=False, default=False)
     card_type = db.Column(db.String(10))  # debit | credit (cards only)
     last4 = db.Column(db.String(4))
-    credit_limit = db.Column(db.Float)
-    opening_balance = db.Column(db.Float, nullable=False, default=0)
+    credit_limit = db.Column(CentavoAmount())
+    opening_balance = db.Column(CentavoAmount(), nullable=False, default=0)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class WalletTransfer(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+    from_wallet_id = db.Column(db.Integer, nullable=False, index=True)
+    to_wallet_id = db.Column(db.Integer, nullable=False, index=True)
+    amount = db.Column(CentavoAmount(), nullable=False)
+    fee = db.Column(CentavoAmount(), nullable=False, default=0)
+    date = db.Column(db.Date, nullable=False, default=app_today)
+    note = db.Column(db.String(200), default="")
+    request_key = db.Column(db.String(80), unique=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+class WalletAdjustment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+    wallet_id = db.Column(db.Integer, nullable=False, index=True)
+    amount = db.Column(CentavoAmount(), nullable=False)  # signed delta, not an income/expense
+    reason = db.Column(db.String(200), nullable=False)
+    date = db.Column(db.Date, nullable=False, default=app_today)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+class WalletReclassification(db.Model):
+    """Audit trail for moving an existing wallet opening balance into dated income."""
+    id = db.Column(db.Integer, primary_key=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+    wallet_id = db.Column(db.Integer, nullable=False, index=True)
+    transaction_id = db.Column(db.Integer, nullable=False, index=True)
+    amount = db.Column(CentavoAmount(), nullable=False)
+    original_date = db.Column(db.Date, nullable=False)
+    reason = db.Column(db.String(200), nullable=False, default="")
+    status = db.Column(db.String(12), nullable=False, default="active")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
 class Transfer(db.Model):
@@ -267,7 +371,7 @@ class Transfer(db.Model):
     family_id = db.Column(db.Integer, index=True, nullable=False)
     from_account_id = db.Column(db.Integer, nullable=False)
     to_account_id = db.Column(db.Integer, nullable=False)
-    amount = db.Column(db.Float, nullable=False)
+    amount = db.Column(CentavoAmount(), nullable=False)
     date = db.Column(db.Date, default=app_today, nullable=False)
     note = db.Column(db.String(200), default="")
     created_by = db.Column(db.Integer)
@@ -278,7 +382,7 @@ class Bill(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     family_id = db.Column(db.Integer, index=True)
     name = db.Column(db.String(120))
-    amount = db.Column(db.Float)
+    amount = db.Column(CentavoAmount())
     due = db.Column(db.Date)
     paid = db.Column(db.Boolean, default=False)
 
@@ -287,8 +391,8 @@ class Goal(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     family_id = db.Column(db.Integer, index=True)
     name = db.Column(db.String(120))
-    target = db.Column(db.Float)
-    saved = db.Column(db.Float, default=0)
+    target = db.Column(CentavoAmount())
+    saved = db.Column(CentavoAmount(), default=0)
 
 
 class GoalContribution(db.Model):
@@ -297,7 +401,7 @@ class GoalContribution(db.Model):
     goal_id = db.Column(db.Integer, index=True, nullable=False)
     user_id = db.Column(db.Integer)
     member_name = db.Column(db.String(120))
-    amount = db.Column(db.Float, nullable=False)
+    amount = db.Column(CentavoAmount(), nullable=False)
     note = db.Column(db.String(200), default="")
     date = db.Column(db.Date, default=app_today, nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
@@ -307,25 +411,179 @@ class Budget(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     family_id = db.Column(db.Integer, index=True, nullable=False)
     category = db.Column(db.String(60), nullable=False)
-    monthly_limit = db.Column(db.Float, nullable=False)
+    monthly_limit = db.Column(CentavoAmount(), nullable=False)
+
+
+class MemberAllocation(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    member_id = db.Column(db.Integer, nullable=False, index=True)
+    created_by = db.Column(db.Integer, nullable=False)
+    kind = db.Column(db.String(20), nullable=False, default="budget")  # budget | allowance_limit | funded_allowance
+    name = db.Column(db.String(100), nullable=False)
+    amount = db.Column(CentavoAmount(), nullable=False)
+    frequency = db.Column(db.String(16), nullable=False, default="monthly")
+    category = db.Column(db.String(60))
+    start_date = db.Column(db.Date, nullable=False, default=app_today)
+    end_date = db.Column(db.Date)
+    source_wallet_id = db.Column(db.Integer)
+    target_wallet_id = db.Column(db.Integer)
+    source_request_id = db.Column(db.Integer)
+    carryover = db.Column(db.Boolean, nullable=False, default=False)
+    next_run_date = db.Column(db.Date)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AllowanceRequest(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    family_id = db.Column(db.Integer, nullable=False, index=True)
+    member_id = db.Column(db.Integer, nullable=False, index=True)
+    allocation_id = db.Column(db.Integer, db.ForeignKey("member_allocation.id"))
+    target_wallet_id = db.Column(db.Integer)
+    request_type = db.Column(db.String(16), nullable=False)  # funded | limit
+    amount = db.Column(CentavoAmount(), nullable=False)
+    reason = db.Column(db.String(200), nullable=False)
+    status = db.Column(db.String(16), nullable=False, default="pending")
+    response = db.Column(db.String(200), default="")
+    transfer_id = db.Column(db.Integer, db.ForeignKey("wallet_transfer.id"))
+    requested_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    resolved_by = db.Column(db.Integer)
+    resolved_at = db.Column(db.DateTime)
+
+
+class AllocationPeriod(db.Model):
+    __table_args__ = (UniqueConstraint("allocation_id", "period_start", name="uq_allocation_period_start"),)
+    id = db.Column(db.Integer, primary_key=True)
+    allocation_id = db.Column(db.Integer, db.ForeignKey("member_allocation.id"), nullable=False, index=True)
+    period_start = db.Column(db.Date, nullable=False)
+    period_end = db.Column(db.Date, nullable=False)
+    allocated_amount = db.Column(CentavoAmount(), nullable=False)
+    carryover_in = db.Column(CentavoAmount(), nullable=False, default=0)
+    status = db.Column(db.String(20), nullable=False, default="active")  # active | paid | insufficient | skipped
+    transfer_id = db.Column(db.Integer, db.ForeignKey("wallet_transfer.id"))
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
 def invitation_digest(inv):
     return hashlib.sha256(f"{inv.id}:{inv.token_nonce}".encode()).hexdigest()
 
 
+def add_subscription_period(start, period):
+    """Add a calendar month or year while clamping month-end dates safely."""
+    if period == "annual":
+        year, month = start.year + 1, start.month
+    else:
+        year, month = start.year + (start.month == 12), start.month % 12 + 1
+    day = min(start.day, (date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)).day)
+    return date(year, month, day)
+
+
+def configured_payment_mode():
+    configured = (os.environ.get("PAYMENT_MODE") or "").strip().lower()
+    # Legacy demo opt-in is deliberately limited to local/test environments.
+    # A hosted academic demo must explicitly set PAYMENT_MODE=demo.
+    mode = configured or ("demo" if os.environ.get("DEMO_PAYMENTS") == "1" and APP_ENV != "production" else "live")
+    if mode not in ("demo", "live"):
+        return "invalid"
+    return mode
+
+
+def subscription_entitled(subscription, mode=None, today=None):
+    mode = mode or configured_payment_mode()
+    today = today or app_today()
+    if not subscription or subscription.payment_mode != mode or mode not in ("demo", "live"):
+        return False
+    if subscription.status not in ("active", "past_due", "cancelled"):
+        return False
+    return bool(subscription.start_date and subscription.expires_at
+                and subscription.start_date <= today < subscription.expires_at)
+
+
+def sync_family_subscription(family):
+    """Keep the family entitlement derived from a paid, in-date subscription."""
+    if not family:
+        return False
+    mode, today = configured_payment_mode(), app_today()
+    rows = Subscription.query.filter_by(family_id=family.id).order_by(Subscription.id.desc()).all()
+    eligible = next((row for row in rows if subscription_entitled(row, mode, today)), None)
+    for row in rows:
+        if row.payment_mode == mode and row.status in ("active", "past_due") and row.expires_at and row.expires_at <= today:
+            row.status = "expired"
+            row.updated_at = datetime.utcnow()
+    desired = "premium" if eligible else "free"
+    if family.plan != desired:
+        family.plan = desired
+        db.session.flush()
+    return bool(eligible)
+
+
 with app.app_context():
     db.create_all()
+    money_v1 = {
+        "account": ("opening_balance",), "tx": ("amount",),
+        "wallet": ("credit_limit", "opening_balance"),
+        "wallet_transfer": ("amount", "fee"), "wallet_adjustment": ("amount",),
+        "transfer": ("amount",), "bill": ("amount",), "goal": ("target", "saved"),
+        "goal_contribution": ("amount",), "budget": ("monthly_limit",),
+        "member_allocation": ("amount",), "allowance_request": ("amount",),
+    }
+    with db.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS gastos_schema_migration (version VARCHAR(80) PRIMARY KEY)")
+        applied = conn.exec_driver_sql("SELECT version FROM gastos_schema_migration WHERE version = 'money-centavos-v1'").first()
+        if not applied:
+            tables = set(db.inspect(db.engine).get_table_names())
+            for table, columns in money_v1.items():
+                if table not in tables:
+                    continue
+                existing = {c["name"] for c in db.inspect(db.engine).get_columns(table)}
+                for column in columns:
+                    if column in existing:
+                        quoted = db.engine.dialect.identifier_preparer.quote
+                        conn.exec_driver_sql(
+                            f"UPDATE {quoted(table)} SET {quoted(column)} = CAST(ROUND({quoted(column)} * 100) AS BIGINT) WHERE {quoted(column)} IS NOT NULL"
+                        )
+            conn.exec_driver_sql("INSERT INTO gastos_schema_migration(version) VALUES ('money-centavos-v1')")
     family_cols = {c["name"] for c in db.inspect(db.engine).get_columns("family")}
     for name, sql in {"paymongo_customer_id": "VARCHAR(100)"}.items():
         if name not in family_cols:
             with db.engine.begin() as conn:
                 conn.exec_driver_sql(f"ALTER TABLE family ADD COLUMN {name} {sql}")
     sub_cols = {c["name"] for c in db.inspect(db.engine).get_columns("subscription")}
-    for name, sql in {"payment_intent_id": "VARCHAR(100)", "payment_method": "VARCHAR(24)"}.items():
+    for name, sql in {"payment_intent_id": "VARCHAR(100)", "payment_method": "VARCHAR(24)",
+                      "owner_id": "INTEGER", "start_date": "DATE", "expires_at": "DATE",
+                      "cancelled_at": "TIMESTAMP", "renewal_preference": "BOOLEAN NOT NULL DEFAULT FALSE",
+                      "payment_mode": "VARCHAR(12) NOT NULL DEFAULT 'live'", "updated_at": "TIMESTAMP"}.items():
         if name not in sub_cols:
             with db.engine.begin() as conn:
                 conn.exec_driver_sql(f"ALTER TABLE subscription ADD COLUMN {name} {sql}")
+    with db.engine.connect() as conn:
+        sub_lifecycle_v1 = conn.exec_driver_sql(
+            "SELECT version FROM gastos_schema_migration WHERE version = 'subscription-lifecycle-v1'"
+        ).first()
+    if not sub_lifecycle_v1:
+        for sub in Subscription.query.order_by(Subscription.id).all():
+            if sub.payment_method == "demo":
+                sub.payment_mode = "demo"
+                # The former one-click demo shortcut recorded no payment; it is not proof of a paid term.
+                if sub.status == "active":
+                    sub.status = "legacy_demo_unverified"
+            else:
+                sub.payment_mode = "live"
+            if not sub.owner_id:
+                owner_user = User.query.filter_by(family_id=sub.family_id, is_owner=True).first()
+                sub.owner_id = owner_user.id if owner_user else None
+            if not sub.start_date and sub.status in ("active", "cancelled", "past_due"):
+                sub.start_date = (sub.created_at or datetime.utcnow()).date()
+            if sub.start_date and not sub.expires_at:
+                sub.expires_at = add_subscription_period(sub.start_date, sub.period)
+            if not sub.updated_at:
+                sub.updated_at = sub.created_at or datetime.utcnow()
+        db.session.commit()
+        try:
+            with db.engine.begin() as conn:
+                conn.exec_driver_sql("INSERT INTO gastos_schema_migration(version) VALUES ('subscription-lifecycle-v1')")
+        except IntegrityError:
+            db.session.rollback()
     user_cols = {c["name"] for c in db.inspect(db.engine).get_columns("user")}
     user_table = db.engine.dialect.identifier_preparer.quote(User.__tablename__)
     for name, sql in {"session_version": "INTEGER NOT NULL DEFAULT 0",
@@ -336,10 +594,37 @@ with app.app_context():
                 conn.exec_driver_sql(f"ALTER TABLE {user_table} ADD COLUMN {name} {sql}")
     tx_cols = {c["name"] for c in db.inspect(db.engine).get_columns("tx")}
     for name, sql in {"status": "VARCHAR(12) NOT NULL DEFAULT 'approved'", "receipt_data": "TEXT",
-                      "account_id": "INTEGER", "wallet_id": "INTEGER"}.items():
+                      "account_id": "INTEGER", "wallet_id": "INTEGER", "responsible_id": "INTEGER"}.items():
         if name not in tx_cols:
             with db.engine.begin() as conn:
                 conn.exec_driver_sql(f"ALTER TABLE tx ADD COLUMN {name} {sql}")
+    with db.engine.begin() as conn:
+        legacy_attribution = conn.exec_driver_sql(
+            "SELECT version FROM gastos_schema_migration WHERE version = 'tx-responsible-v1'"
+        ).first()
+        if not legacy_attribution:
+            quote = db.engine.dialect.identifier_preparer.quote
+            tx_table, user_table = quote(Tx.__tablename__), quote(User.__tablename__)
+            conn.exec_driver_sql(
+                f"UPDATE {tx_table} SET responsible_id = user_id "
+                f"WHERE responsible_id IS NULL AND user_id IS NOT NULL AND EXISTS ("
+                f"SELECT 1 FROM {user_table} AS u WHERE u.id = {tx_table}.user_id "
+                f"AND u.family_id = {tx_table}.family_id)"
+            )
+            conn.exec_driver_sql("INSERT INTO gastos_schema_migration(version) VALUES ('tx-responsible-v1')")
+    wallet_cols = {c["name"] for c in db.inspect(db.engine).get_columns("wallet")}
+    for name, sql in {"description": "VARCHAR(200)", "archived": "BOOLEAN NOT NULL DEFAULT FALSE"}.items():
+        if name not in wallet_cols:
+            with db.engine.begin() as conn:
+                conn.exec_driver_sql(f"ALTER TABLE wallet ADD COLUMN {name} {sql}")
+    allocation_cols = {c["name"] for c in db.inspect(db.engine).get_columns("member_allocation")}
+    for name, sql in {"source_wallet_id": "INTEGER", "target_wallet_id": "INTEGER", "source_request_id": "INTEGER",
+                       "carryover": "BOOLEAN NOT NULL DEFAULT FALSE", "next_run_date": "DATE"}.items():
+        if name not in allocation_cols:
+            with db.engine.begin() as conn:
+                conn.exec_driver_sql(f"ALTER TABLE member_allocation ADD COLUMN {name} {sql}")
+    with db.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS uq_member_allocation_source_request ON member_allocation(source_request_id)")
     # Additive migration for databases created by earlier Gastos versions.
     cols ={c["name"] for c in db.inspect(db.engine).get_columns("invite")}
     for name, sql in {
@@ -446,7 +731,7 @@ def body():
 
 
 def premium():
-    return g.f.plan == "premium"
+    return sync_family_subscription(g.f)
 
 
 def approved_tx():
@@ -515,6 +800,8 @@ def fam(f):
         g.f = db.session.get(Family, g.u.family_id)
         if not g.f:
             return err("Family not found", 404)
+        sync_family_subscription(g.f)
+        db.session.commit()
         return f(*a, **k)
     return w
 
@@ -679,19 +966,20 @@ def apply_subscription_status(subscription, provider_status):
     if provider_status not in allowed:
         return False
     subscription.status = provider_status
+    subscription.payment_mode = "live"
+    subscription.updated_at = datetime.utcnow()
+    if provider_status == "active":
+        today = app_today()
+        if not subscription.start_date:
+            subscription.start_date = today
+        if not subscription.expires_at:
+            subscription.expires_at = add_subscription_period(subscription.start_date, subscription.period)
+    if provider_status == "cancelled":
+        subscription.cancelled_at = subscription.cancelled_at or datetime.utcnow()
     family = db.session.get(Family, subscription.family_id)
     if not family:
         return False
-    if provider_status == "active":
-        family.plan = "premium"
-    elif provider_status in ("incomplete_cancelled", "unpaid", "cancelled"):
-        other_active = Subscription.query.filter(
-            Subscription.family_id == family.id,
-            Subscription.status.in_(("active", "past_due")),
-            Subscription.id != subscription.id,
-        ).first()
-        if not other_active:
-            family.plan = "free"
+    sync_family_subscription(family)
     return True
 
 
@@ -781,6 +1069,7 @@ def signup():
         if email != invited.email.lower():
             return err("Create the account using the email address this invitation was sent to", 403)
         family = db.session.get(Family, invited.family_id)
+        sync_family_subscription(family)
         used = User.query.filter_by(family_id=invited.family_id).count()
         if not family or used >= LIMIT.get(family.plan, LIMIT["free"]):
             return err("This family has reached its member limit", 409)
@@ -817,9 +1106,10 @@ def signin():
 @app.get("/api/me")
 @auth
 def me():
-    u, out = g.u, {"name": g.u.name, "email": g.u.email, "family": None}
+    u, out = g.u, {"id": g.u.id, "name": g.u.name, "email": g.u.email, "family": None}
     if u.family_id:
         f = db.session.get(Family, u.family_id)
+        sync_family_subscription(f)
         invites = []
         if u.is_owner:
             invites = [{"id": i.id, "email": i.email, "role": i.role or "Member",
@@ -895,9 +1185,27 @@ def profile():
     return jsonify(result)
 
 
-@app.post("/api/family")
+@app.route("/api/family", methods=["GET", "POST"])
 @auth
 def make_family():
+    if request.method == "GET":
+        if not g.u.family_id:
+            return err("Create or join a family first", 404)
+        family = db.session.get(Family, g.u.family_id)
+        if not family:
+            return err("Family not found", 404)
+        sync_family_subscription(family)
+        members = User.query.filter_by(family_id=family.id).order_by(User.id).all()
+        return jsonify(id=family.id, name=family.name, plan=family.plan,
+                       limit=LIMIT.get(family.plan, LIMIT["free"]),
+                       role="Owner" if g.u.is_owner else (g.u.role or "Member"),
+                       owner=g.u.is_owner,
+                       permissions={"manage_members": bool(g.u.is_owner),
+                                    "manage_finances": can_manage_finances(g.u),
+                                    "manage_billing": bool(g.u.is_owner)},
+                       members=[{"id": member.id, "name": member.name,
+                                 "role": "Owner" if member.is_owner else (member.role or "Member"),
+                                 "owner": bool(member.is_owner)} for member in members])
     d = body()
     if g.u.family_id:
         return err("You already have a family")
@@ -950,6 +1258,387 @@ def update_family_member_role(user_id):
     member.role = role
     db.session.commit()
     return jsonify(ok=1, member={"id": member.id, "role": member.role})
+
+
+def next_month_start(day):
+    return (day.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def period_bounds(row, start):
+    if row.frequency == "daily":
+        end = start
+    elif row.frequency == "weekly":
+        end = start + timedelta(days=6)
+    elif row.frequency == "monthly":
+        end = next_month_start(start) - timedelta(days=1)
+    elif row.frequency == "custom":
+        end = row.end_date or start
+    else:
+        end = start
+    if row.end_date:
+        end = min(end, row.end_date)
+    return start, end
+
+
+def period_next_start(row, start):
+    if row.frequency == "daily": return start + timedelta(days=1)
+    if row.frequency == "weekly": return start + timedelta(days=7)
+    if row.frequency == "monthly": return next_month_start(start)
+    return None
+
+
+def allocation_period(row, today=None):
+    today = today or app_today()
+    if today < row.start_date or (row.end_date and today > row.end_date): return None
+    if row.frequency == "daily":
+        start = today
+    elif row.frequency == "weekly":
+        start = row.start_date + timedelta(days=((today-row.start_date).days // 7) * 7)
+    elif row.frequency == "monthly":
+        start = row.start_date if (row.start_date.year,row.start_date.month)==(today.year,today.month) else today.replace(day=1)
+    else:
+        start = row.start_date
+    return period_bounds(row, start)
+
+
+def period_spent(row, start, end):
+    filters=[Tx.family_id==row.family_id,Tx.kind=="expense",Tx.status=="approved",
+             Tx.date>=start,Tx.date<=end,Tx.responsible_id==row.member_id]
+    if row.kind == "funded_allowance":
+        filters.append(Tx.wallet_id==row.target_wallet_id)
+    elif row.category:
+        filters.append(Tx.category==row.category)
+    return db.session.query(db.func.sum(Tx.amount)).filter(*filters).scalar() or ZERO_MONEY
+
+
+def ensure_budget_periods(row, today=None):
+    """Persist each allowance/budget period once so prior periods remain auditable."""
+    if row.kind == "funded_allowance": return
+    today=today or app_today()
+    start=row.start_date; carry=ZERO_MONEY; count=0
+    while start<=today and (not row.end_date or start<=row.end_date) and count<5000:
+        first,last=period_bounds(row,start)
+        period=AllocationPeriod.query.filter_by(allocation_id=row.id,period_start=first).first()
+        if period is None:
+            period=AllocationPeriod(allocation_id=row.id,period_start=first,period_end=last,
+                                    allocated_amount=row.amount+carry,carryover_in=carry,status="active")
+            db.session.add(period);db.session.flush()
+        else:
+            period.period_end=last;period.carryover_in=carry
+            period.allocated_amount=row.amount+carry
+        period.status="active" if last>=today else "closed"
+        spent=period_spent(row,first,last)
+        carry=max(ZERO_MONEY,period.allocated_amount-spent) if row.carryover else ZERO_MONEY
+        following=period_next_start(row,start)
+        if not following: break
+        start=following;count+=1
+    if count>=5000:
+        raise ValueError("This allocation spans too many periods to build safely")
+    db.session.flush()
+
+
+def process_due_allowances(family_id=None, today=None):
+    """Pay due recurring funded allowances once per period, retaining insufficient-funds entries for retry."""
+    today=today or app_today(); paid=0
+    q=MemberAllocation.query.filter_by(kind="funded_allowance")
+    if family_id is not None: q=q.filter_by(family_id=family_id)
+    for allocation in q.order_by(MemberAllocation.id):
+        next_run=allocation.next_run_date or allocation.start_date
+        attempts=0
+        while next_run<=today and (not allocation.end_date or next_run<=allocation.end_date) and attempts<5000:
+            first,last=period_bounds(allocation,next_run)
+            period=AllocationPeriod.query.filter_by(allocation_id=allocation.id,period_start=first).first()
+            if period and period.status=="paid":
+                next_run=period_next_start(allocation,first)
+                if not next_run: break
+                allocation.next_run_date=next_run;attempts+=1;continue
+            if period is None:
+                period=AllocationPeriod(allocation_id=allocation.id,period_start=first,period_end=last,
+                                        allocated_amount=allocation.amount,status="active")
+                db.session.add(period);db.session.flush()
+            source=Wallet.query.filter_by(id=allocation.source_wallet_id,user_id=allocation.created_by,archived=False).first()
+            target=Wallet.query.filter_by(id=allocation.target_wallet_id,user_id=allocation.member_id,archived=False).first()
+            creator=User.query.filter_by(id=allocation.created_by,family_id=allocation.family_id).first()
+            member=User.query.filter_by(id=allocation.member_id,family_id=allocation.family_id).first()
+            if not source or not target or not creator or not member:
+                period.status="insufficient";db.session.commit();break
+            balance=wallet_json(source,wallet_sums(source.user_id),{})["balance"]
+            if balance<allocation.amount:
+                period.status="insufficient";db.session.commit();break
+            transfer=WalletTransfer(family_id=allocation.family_id,user_id=allocation.created_by,
+                from_wallet_id=source.id,to_wallet_id=target.id,amount=allocation.amount,fee=ZERO_MONEY,
+                date=first,note=f"Recurring allowance: {allocation.name}",
+                request_key=f"allocation-{allocation.id}-{first.isoformat()}")
+            db.session.add(transfer);db.session.flush()
+            period.transfer_id=transfer.id;period.status="paid"
+            next_run=period_next_start(allocation,first)
+            allocation.next_run_date=next_run
+            db.session.commit();paid+=1;attempts+=1
+            if not next_run: break
+    return paid
+
+
+@app.post("/api/cron/allowances")
+def allowance_cron():
+    configured=(os.environ.get("CRON_SECRET") or "").strip()
+    supplied=request.headers.get("Authorization","").removeprefix("Bearer ").strip()
+    if not configured:return err("CRON_SECRET is not configured",503)
+    if not hmac.compare_digest(configured,supplied):return err("Unauthorized",401)
+    try:
+        paid=process_due_allowances()
+        db.session.commit()
+    except Exception:
+        db.session.rollback();app.logger.exception("Recurring allowance run failed")
+        return err("The recurring allowance run failed and can be retried",500)
+    return jsonify(ok=1,paid=paid)
+
+
+@app.route("/api/family/allocations", methods=["GET", "POST"])
+@fam
+def family_allocations():
+    if request.method == "POST":
+        if not can_manage_finances():
+            return err("Only a Parent or the family owner can assign a spending limit", 403)
+        d=body();kind=d.get("kind","budget")
+        try:
+            amount=num(d.get("amount"));start=pdate(d.get("start_date"))
+            end=date.fromisoformat(d["end_date"]) if d.get("end_date") else None
+        except (ValueError,TypeError,KeyError) as e:return err(str(e) or "Enter a valid amount and date")
+        name=d.get("name") if isinstance(d.get("name"),str) else ""
+        frequency=d.get("frequency","monthly")
+        if kind not in ("budget","allowance_limit","funded_allowance"):return err("Choose a spending limit or funded allowance")
+        if frequency not in ("daily","weekly","monthly","once","custom"):return err("Choose a valid frequency")
+        if kind=="funded_allowance" and frequency not in ("daily","weekly","monthly"):return err("Recurring funded allowances can repeat daily, weekly, or monthly")
+        if not name.strip() or len(name)>100:return err("Enter a name up to 100 characters")
+        if end and end<start:return err("End date must be on or after the start date")
+        member_id=None;source_id=target_id=None
+        if kind=="funded_allowance":
+            try: request_id=int(d.get("request_id"));source_id=int(d.get("source_wallet_id"))
+            except (TypeError,ValueError):return err("Approve a funded allowance request and choose a source wallet")
+            approved=AllowanceRequest.query.filter_by(id=request_id,family_id=g.f.id,status="approved",request_type="funded").first()
+            if not approved:return err("A funded allowance request must be approved first",409)
+            existing=MemberAllocation.query.filter_by(source_request_id=request_id).first()
+            if existing:return jsonify(ok=1,id=existing.id,duplicate=1)
+            member_id=approved.member_id;target_id=approved.target_wallet_id
+            source=Wallet.query.filter_by(id=source_id,user_id=g.u.id,archived=False).first()
+            target=Wallet.query.filter_by(id=target_id,user_id=member_id,archived=False).first()
+            if not source or not target:return err("Choose your wallet and the member's active allowance wallet")
+        else:
+            try:member_id=int(d.get("member_id"))
+            except (TypeError,ValueError):return err("Choose a family member")
+        member=User.query.filter_by(id=member_id,family_id=g.f.id).first()
+        if not member:return err("Choose a current family member")
+        carryover=kind!="funded_allowance" and d.get("carryover") in (True,"true","1","on")
+        row=MemberAllocation(family_id=g.f.id,member_id=member_id,created_by=g.u.id,kind=kind,name=name.strip(),amount=amount,frequency=frequency,category=(d.get("category") or "")[:60] or None,start_date=start,end_date=end,source_wallet_id=source_id,target_wallet_id=target_id,source_request_id=request_id if kind=="funded_allowance" else None,carryover=carryover,next_run_date=start if kind=="funded_allowance" else None)
+        try:
+            db.session.add(row);db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            existing=MemberAllocation.query.filter_by(source_request_id=request_id).first() if kind=="funded_allowance" else None
+            if existing:return jsonify(ok=1,id=existing.id,duplicate=1)
+            raise
+        if kind=="funded_allowance":
+            approved_transfer=db.session.get(WalletTransfer,approved.transfer_id) if approved.transfer_id else None
+            if approved_transfer and approved_transfer.date>=start:
+                first,last=period_bounds(row,start)
+                db.session.add(AllocationPeriod(allocation_id=row.id,period_start=first,period_end=last,
+                    allocated_amount=approved_transfer.amount,status="paid",transfer_id=approved_transfer.id))
+                row.next_run_date=period_next_start(row,start)
+        db.session.commit()
+        if kind=="funded_allowance": process_due_allowances(g.f.id)
+        return jsonify(ok=1,id=row.id)
+    member_id=request.args.get("member_id",type=int)
+    if member_id is None: member_id=g.u.id
+    if member_id!=g.u.id and not can_manage_finances():return err("You can only view your own allocations",403)
+    if not User.query.filter_by(id=member_id,family_id=g.f.id).first():return err("Family member not found",404)
+    process_due_allowances(g.f.id)
+    result=[]
+    for row in MemberAllocation.query.filter_by(family_id=g.f.id,member_id=member_id).order_by(MemberAllocation.start_date.desc()):
+        period=allocation_period(row)
+        allocation_period_row=None;spent=ZERO_MONEY;allocated=row.amount;status="scheduled" if period is None else "active"
+        if period:
+            a,b=period
+            if row.kind!="funded_allowance":ensure_budget_periods(row)
+            allocation_period_row=AllocationPeriod.query.filter_by(allocation_id=row.id,period_start=a).first()
+            if allocation_period_row:
+                allocated=allocation_period_row.allocated_amount;status=allocation_period_row.status
+            spent=period_spent(row,a,b)
+        result.append({"id":row.id,"member_id":member_id,"kind":row.kind,"name":row.name,"amount":allocated,"base_amount":row.amount,"frequency":row.frequency,"category":row.category,"start_date":row.start_date.isoformat(),"end_date":row.end_date.isoformat() if row.end_date else None,"spent":spent,"remaining":max(ZERO_MONEY,allocated-spent).quantize(CENTAVO),"percent":round(spent*100/allocated) if allocated else 0,"period_start":period[0].isoformat() if period else None,"period_end":period[1].isoformat() if period else None,"next_run_date":row.next_run_date.isoformat() if row.next_run_date else None,"carryover":row.carryover,"status":status})
+    db.session.commit()
+    return jsonify(result)
+
+
+@app.get("/api/family/allocations/<int:allocation_id>/history")
+@fam
+def allocation_history(allocation_id):
+    row=MemberAllocation.query.filter_by(id=allocation_id,family_id=g.f.id).first_or_404()
+    if row.member_id!=g.u.id and not can_manage_finances():return err("You can only view your own allowance history",403)
+    process_due_allowances(g.f.id)
+    if row.kind!="funded_allowance":ensure_budget_periods(row)
+    history=[]
+    for p in AllocationPeriod.query.filter_by(allocation_id=row.id).order_by(AllocationPeriod.period_start.desc()).limit(120):
+        spent=period_spent(row,p.period_start,p.period_end)
+        history.append({"period_start":p.period_start.isoformat(),"period_end":p.period_end.isoformat(),"allocated":p.allocated_amount,"carryover_in":p.carryover_in,"spent":spent,"remaining":max(ZERO_MONEY,p.allocated_amount-spent).quantize(CENTAVO),"status":p.status,"transfer_id":p.transfer_id})
+    db.session.commit()
+    return jsonify(history)
+
+
+def allowance_request_json(row):
+    member = User.query.get(row.member_id)
+    allocation = MemberAllocation.query.get(row.allocation_id) if row.allocation_id else None
+    return {"id": row.id, "member_id": row.member_id, "member": member.name if member else "Former member",
+            "allocation_id": row.allocation_id, "allocation": allocation.name if allocation else None,
+            "type": row.request_type, "amount": row.amount, "reason": row.reason, "status": row.status,
+            "response": row.response, "requested_at": row.requested_at.isoformat(),
+            "resolved_at": row.resolved_at.isoformat() if row.resolved_at else None}
+
+
+@app.route("/api/family/allowance-requests", methods=["GET", "POST"])
+@fam
+def allowance_requests():
+    if request.method == "GET":
+        q = AllowanceRequest.query.filter_by(family_id=g.f.id)
+        if not can_manage_finances():
+            q = q.filter_by(member_id=g.u.id)
+        elif request.args.get("member_id", type=int):
+            q = q.filter_by(member_id=request.args.get("member_id", type=int))
+        status = request.args.get("status")
+        if status in ("pending", "approved", "rejected", "canceled"):
+            q = q.filter_by(status=status)
+        return jsonify([allowance_request_json(x) for x in q.order_by(AllowanceRequest.requested_at.desc()).limit(100)])
+    d = body()
+    try:
+        amount = num(d.get("amount"))
+    except ValueError as e:
+        return err(str(e))
+    request_type = d.get("type", "funded")
+    reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+    allocation_id = d.get("allocation_id")
+    if not can_manage_finances() and request_type not in ("funded", "limit"):
+        return err("Choose a funded allowance or limit increase")
+    if request_type not in ("funded", "limit") or not reason.strip() or len(reason) > 200:
+        return err("Enter a request type and a reason up to 200 characters")
+    allocation = None
+    if allocation_id not in (None, ""):
+        try:
+            allocation_id = int(allocation_id)
+        except (TypeError, ValueError):
+            return err("Choose a valid allowance")
+        allocation = MemberAllocation.query.filter_by(id=allocation_id, family_id=g.f.id, member_id=g.u.id).first()
+        if not allocation:
+            return err("That allowance is not assigned to you", 403)
+    if request_type == "limit" and not allocation:
+        return err("Choose the spending limit you want to increase")
+    target_wallet_id = None
+    if request_type == "funded":
+        try: target_wallet_id = int(d.get("target_wallet_id"))
+        except (TypeError, ValueError): return err("Choose the wallet where you want to receive the allowance")
+        if not Wallet.query.filter_by(id=target_wallet_id, user_id=g.u.id, archived=False).first():
+            return err("Choose one of your active wallets", 403)
+    row = AllowanceRequest(family_id=g.f.id, member_id=g.u.id, allocation_id=allocation.id if allocation else None,
+                          target_wallet_id=target_wallet_id, request_type=request_type, amount=amount, reason=reason.strip())
+    db.session.add(row); db.session.commit()
+    return jsonify(ok=1, id=row.id, status=row.status)
+
+
+@app.post("/api/family/allowance-requests/<int:request_id>/decision")
+@fam
+def allowance_request_decision(request_id):
+    if not can_manage_finances():
+        return err("Only a Parent or the family owner can decide allowance requests", 403)
+    row = AllowanceRequest.query.filter_by(id=request_id, family_id=g.f.id).first_or_404()
+    if row.status != "pending":
+        return err("This request has already been resolved", 409)
+    d = body(); decision = d.get("decision")
+    response = d.get("response") if isinstance(d.get("response"), str) else ""
+    if decision not in ("approve", "reject"):
+        return err("Choose approve or reject")
+    if decision == "approve":
+        if row.request_type == "limit":
+            allocation = MemberAllocation.query.filter_by(id=row.allocation_id, family_id=g.f.id, member_id=row.member_id).first()
+            if not allocation:
+                return err("The spending limit for this request no longer exists", 409)
+            allocation.amount += row.amount
+        else:
+            try:
+                source_id = int(d.get("from_wallet_id")); target_id = row.target_wallet_id
+                transfer_date = pdate(d.get("date") or app_today().isoformat())
+            except (ValueError, TypeError) as e:
+                return err(str(e) or "Choose source and destination wallets")
+            source = Wallet.query.filter_by(id=source_id, user_id=g.u.id, archived=False).first()
+            target = Wallet.query.filter_by(id=target_id, user_id=row.member_id, archived=False).first()
+            if not source or not target or source.id == target.id:
+                return err("Choose your active source wallet and the member's active allowance wallet")
+            problem = overdraft_error(source.id, row.amount)
+            if problem:
+                return err(problem)
+            transfer = WalletTransfer(family_id=g.f.id, user_id=g.u.id, from_wallet_id=source.id,
+                                      to_wallet_id=target.id, amount=row.amount, fee=0, date=transfer_date,
+                                      note=f"Allowance for {User.query.get(row.member_id).name}: {row.reason[:140]}",
+                                      request_key=f"allowance-request-{row.id}")
+            db.session.add(transfer); db.session.flush(); row.transfer_id = transfer.id
+    row.status = "approved" if decision == "approve" else "rejected"
+    row.response = response.strip()[:200]; row.resolved_by = g.u.id; row.resolved_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify(ok=1, status=row.status, transfer_id=row.transfer_id)
+
+
+@app.post("/api/family/allowance-requests/<int:request_id>/cancel")
+@fam
+def allowance_request_cancel(request_id):
+    row = AllowanceRequest.query.filter_by(id=request_id, family_id=g.f.id, member_id=g.u.id).first_or_404()
+    if row.status != "pending":
+        return err("Only pending requests can be canceled", 409)
+    row.status = "canceled"; row.resolved_at = datetime.utcnow(); db.session.commit()
+    return jsonify(ok=1)
+
+
+@app.get("/api/family/members/<int:user_id>/financials")
+@fam
+def member_financials(user_id):
+    member=User.query.filter_by(id=user_id,family_id=g.f.id).first_or_404()
+    if member.id!=g.u.id and not can_manage_finances():return err("You can only view your own financial overview",403)
+    today=app_today()
+    try:
+        year=int(request.args.get("year",today.year));month=int(request.args.get("month",today.month))
+        if year<2000 or year>today.year+1 or month<1 or month>12: raise ValueError
+        start=date(year,month,1);end=date(year+(month==12),month%12+1,1)
+    except (TypeError,ValueError):return err("Choose a valid month and year")
+    q=Tx.query.filter(Tx.family_id==g.f.id,Tx.status=="approved",Tx.kind=="expense",Tx.date>=start,Tx.date<end,Tx.responsible_id==member.id)
+    rows=q.order_by(Tx.date.desc(),Tx.id.desc()).limit(100).all()
+    allocations=MemberAllocation.query.filter_by(family_id=g.f.id,member_id=member.id).all()
+    cats={category:amount for category,amount in db.session.query(Tx.category,db.func.sum(Tx.amount)).filter(Tx.family_id==g.f.id,Tx.status=="approved",Tx.kind=="expense",Tx.date>=start,Tx.date<end,Tx.responsible_id==member.id).group_by(Tx.category).all()}
+    trend=[{"date":day.isoformat(),"amount":amount} for day,amount in db.session.query(Tx.date,db.func.sum(Tx.amount)).filter(Tx.family_id==g.f.id,Tx.status=="approved",Tx.kind=="expense",Tx.date>=start,Tx.date<end,Tx.responsible_id==member.id).group_by(Tx.date).order_by(Tx.date).all()]
+    total=db.session.query(db.func.sum(Tx.amount)).filter(Tx.family_id==g.f.id,Tx.status=="approved",Tx.kind=="expense",Tx.date>=start,Tx.date<end,Tx.responsible_id==member.id).scalar() or ZERO_MONEY
+    return jsonify(member={"id":member.id,"name":member.name,"role":"Owner" if member.is_owner else member.role},month={"spent":total,"categories":cats,"trend":trend},allocations=[{"id":a.id,"name":a.name,"kind":a.kind,"amount":a.amount} for a in allocations],transactions=[{"id":r.id,"amount":r.amount,"category":r.category,"note":r.note,"date":r.date.isoformat(),"recorded_by":User.query.get(r.user_id).name if User.query.get(r.user_id) else "Former member"} for r in rows])
+
+
+@app.get("/api/family/financial-overview")
+@fam
+def family_financial_overview():
+    if not can_manage_finances(): return err("Only a Parent or family owner can view family spending comparisons", 403)
+    today=app_today()
+    try:
+        year=int(request.args.get("year",today.year));month=int(request.args.get("month",today.month))
+        if year<2000 or year>today.year+1 or month<1 or month>12:raise ValueError
+        start=date(year,month,1);end=date(year+(month==12),month%12+1,1)
+    except (TypeError,ValueError):return err("Choose a valid month and year")
+    expenses=Tx.query.filter(Tx.family_id==g.f.id,Tx.kind=="expense",Tx.status=="approved",Tx.date>=start,Tx.date<end).all()
+    users=User.query.filter_by(family_id=g.f.id).order_by(User.id).all()
+    names={u.id:u.name for u in users};spent={u.id:ZERO_MONEY for u in users};shared=ZERO_MONEY
+    for row in expenses:
+        responsible=row.responsible_id
+        if responsible in spent:spent[responsible]+=row.amount
+        else:shared+=row.amount
+    members=[]
+    for u in users:
+        allocations=MemberAllocation.query.filter_by(family_id=g.f.id,member_id=u.id,kind="budget").all()
+        assigned=sum(a.amount for a in allocations if (not a.end_date or a.end_date>=start) and a.start_date<end)
+        amount=spent[u.id]
+        members.append({"id":u.id,"name":u.name,"role":"Owner" if u.is_owner else u.role,"budget":round(assigned,2),"spent":round(amount,2),"remaining":round(assigned-amount,2),"percent":round(amount*100/assigned) if assigned else 0})
+    total=sum(r.amount for r in expenses)
+    attributed=sum(spent.values())
+    return jsonify(period={"year":year,"month":month},total=round(total,2),member_total=round(attributed,2),shared=round(shared,2),members=members)
 
 
 @app.post("/api/invite")
@@ -1035,6 +1724,7 @@ def accept_invitation(token):
     if g.u.family_id:
         return err("You already belong to a family", 409)
     family = db.session.get(Family, inv.family_id)
+    sync_family_subscription(family)
     used = User.query.filter_by(family_id=inv.family_id).count()
     if not family or used >= LIMIT.get(family.plan, LIMIT["free"]):
         return err("This family has reached its member limit", 409)
@@ -1085,37 +1775,13 @@ def resend_invitation(i):
 @app.post("/api/upgrade")
 @fam
 def upgrade():
-    # shortcut: simulated payment for class demos (DEMO_PAYMENTS=1); real billing goes through /api/subscriptions/checkout
-    if not g.u.is_owner:
-        return err("Only the family owner can manage billing", 403)
-    if os.environ.get("DEMO_PAYMENTS") != "1":
-        return err("Premium activation requires a verified payment. Demo payments are turned off on this server.", 503)
-    if g.f.plan == "premium":
-        return err("Your family is already on Premium", 409)
-    period = body().get("period")
-    if period not in ("monthly", "annual"):
-        return err("Choose monthly or annual billing")
-    db.session.add(Subscription(family_id=g.f.id, plan="premium", period=period,
-                                amount=99 if period == "monthly" else 999, status="active", payment_method="demo"))
-    g.f.plan = "premium"
-    db.session.commit()
-    return jsonify(ok=1)
+    return err("Premium checkout must be started from /api/subscriptions/checkout", 410)
 
 
 @app.post("/api/downgrade")
 @fam
 def downgrade():
-    if not g.u.is_owner:
-        return err("Only the family owner can manage billing", 403)
-    if g.f.plan != "premium":
-        return err("Your family is already on the Free plan", 409)
-    if User.query.filter_by(family_id=g.f.id).count() > LIMIT["free"]:
-        return err(f"The Free plan allows {LIMIT['free']} members. Remove members before switching.", 409)
-    for sub in Subscription.query.filter_by(family_id=g.f.id, status="active"):
-        sub.status = "cancelled"
-    g.f.plan = "free"
-    db.session.commit()
-    return jsonify(ok=1)
+    return err("Manage cancellation from /api/subscriptions/cancel", 410)
 
 
 @app.post("/api/subscriptions/checkout")
@@ -1127,15 +1793,72 @@ def checkout():
     period = d.get("period")
     if period not in ("monthly", "annual"):
         return err("Choose monthly or annual billing")
+    mode = configured_payment_mode()
+    if mode not in ("demo", "live"):
+        return err("Subscription checkout is disabled. Set PAYMENT_MODE=demo for an isolated demo or configure PAYMENT_MODE=live with PayMongo.", 503)
+    action = d.get("action", "purchase")
+    if action not in ("purchase", "renew"):
+        return err("Choose purchase or renewal")
+    amount = 99 if period == "monthly" else 999
+    if mode == "demo":
+        method = d.get("payment_method")
+        if method not in ("gcash", "maya", "card"):
+            return err("Choose GCash, Maya, or a simulated card")
+        key = d.get("idempotency_key")
+        key = key.strip()[:100] if isinstance(key, str) else ""
+        if not key:
+            key = secrets.token_urlsafe(24)
+        prior = SubscriptionPayment.query.filter_by(idempotency_key=key, family_id=g.f.id).first()
+        if prior:
+            return jsonify(ok=1, mode="demo", payment_id=prior.id, subscription_id=prior.subscription_id,
+                           amount=prior.amount, currency=prior.currency, reference=prior.reference,
+                           status=prior.status, payment_method=prior.payment_method)
+        pending = (SubscriptionPayment.query.join(Subscription, Subscription.id == SubscriptionPayment.subscription_id)
+                   .filter(SubscriptionPayment.family_id == g.f.id, SubscriptionPayment.payment_mode == "demo",
+                           SubscriptionPayment.status == "pending")
+                   .order_by(SubscriptionPayment.id.desc()).first())
+        if pending:
+            pending_sub = db.session.get(Subscription, pending.subscription_id)
+            if pending_sub and pending_sub.period == period and pending.payment_method == method:
+                return jsonify(ok=1, mode="demo", payment_id=pending.id, subscription_id=pending.subscription_id,
+                               amount=pending.amount, currency=pending.currency, reference=pending.reference,
+                               status=pending.status, payment_method=pending.payment_method, resumed=True)
+            return err("A simulated payment is already pending. Complete or cancel it before starting another.", 409)
+        active = Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).all()
+        current = next((s for s in active if subscription_entitled(s, "demo")), None)
+        if current and action != "renew":
+            return err("Your family already has active Premium. Choose Renew subscription.", 409)
+        sub = Subscription(family_id=g.f.id, owner_id=g.u.id, plan="premium", period=period,
+                           amount=amount, status="pending_payment", payment_method=method,
+                           payment_mode="demo", renewal_preference=False)
+        db.session.add(sub)
+        db.session.flush()
+        reference = f"GST-DEMO-{app_today():%Y%m%d}-{secrets.token_hex(5).upper()}"
+        payment = SubscriptionPayment(subscription_id=sub.id, family_id=g.f.id, amount=amount,
+            payment_method=method, reference=reference, idempotency_key=key,
+            status="pending", payment_mode="demo")
+        db.session.add(payment)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            prior = SubscriptionPayment.query.filter_by(idempotency_key=key, family_id=g.f.id).first()
+            if not prior:
+                return err("Checkout could not be started. Please try again.", 409)
+            payment = prior
+        return jsonify(ok=1, mode="demo", payment_id=payment.id, subscription_id=payment.subscription_id,
+                       amount=payment.amount, currency=payment.currency, reference=payment.reference,
+                       status=payment.status, payment_method=payment.payment_method)
     method = d.get("payment_method")
-    if method not in ("card", "paymaya"):
+    idem = d.get("idempotency_key") if isinstance(d.get("idempotency_key"), str) else ""
+    idem = idem.strip()[:100] or secrets.token_urlsafe(24)
+    if method not in ("card", "paymaya", "maya"):
         return err("Choose a supported payment method")
     if not os.environ.get("PAYMENT_PUBLIC_KEY"):
         return err("PayMongo public key is not configured. No payment was created.", 503)
     plan_id = os.environ.get("PAYMONGO_PLAN_MONTHLY_ID" if period == "monthly" else "PAYMONGO_PLAN_ANNUAL_ID", "")
     if not plan_id:
         return err("PayMongo plan IDs are not configured. Create the test plans and add their IDs before checkout.", 503)
-    amount = 99 if period == "monthly" else 999
     try:
         plan = paymongo_request("GET", f"/subscriptions/plans/{plan_id}").get("data", {}).get("attributes", {})
         expected_intervals = {"monthly": {"monthly", "month"}, "annual": {"yearly", "year"}}
@@ -1143,8 +1866,9 @@ def checkout():
                 or plan.get("interval") not in expected_intervals[period]
                 or plan.get("interval_count", 1) != 1):
             return err("The configured PayMongo plan does not match this Gastos price. Checkout was not started.", 503)
-        active = Subscription.query.filter_by(family_id=g.f.id, status="active").order_by(Subscription.id.desc()).first()
-        if active:
+        active = next((s for s in Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).all()
+                       if subscription_entitled(s, "live")), None)
+        if active and (action != "renew" or mode == "live"):
             return err("This family already has an active Premium subscription", 409)
         pending = Subscription.query.filter(
             Subscription.family_id == g.f.id,
@@ -1174,8 +1898,9 @@ def checkout():
                 if not family.paymongo_customer_id:
                     raise PayMongoError()
                 db.session.commit()
-            local_subscription = Subscription(family_id=family.id, plan="premium", period=period,
-                                              amount=amount, status="pending_payment", payment_method=method)
+            local_subscription = Subscription(family_id=family.id, owner_id=g.u.id, plan="premium", period=period,
+                                              amount=amount, status="pending_payment", payment_method=method,
+                                              payment_mode="live", renewal_preference=True)
             db.session.add(local_subscription)
             db.session.commit()
             result = paymongo_request("POST", "/subscriptions", {"data": {"attributes": {
@@ -1194,11 +1919,17 @@ def checkout():
             client_key = pi.get("client_key")
         if not client_key:
             return err("PayMongo did not return a client payment token. No payment was confirmed.", 502)
+        local_payment = SubscriptionPayment.query.filter_by(subscription_id=local_subscription.id).order_by(SubscriptionPayment.id.desc()).first()
+        if not local_payment:
+            db.session.add(SubscriptionPayment(subscription_id=local_subscription.id, family_id=g.f.id,
+                amount=amount, payment_method=method, reference=local_subscription.payment_intent_id,
+                idempotency_key=idem, status="pending", payment_mode="live"))
+            db.session.commit()
         try:
             return_url = public_app_link({"payment": str(local_subscription.id)})
         except (RuntimeError, ValueError):
             return err("APP_BASE_URL must be a reachable HTTPS address before payment checkout.", 503)
-        return jsonify(ok=1, subscription_id=local_subscription.id,
+        return jsonify(ok=1, mode="live", subscription_id=local_subscription.id,
                        payment_intent_id=local_subscription.payment_intent_id,
                        client_key=client_key, public_key=os.environ["PAYMENT_PUBLIC_KEY"],
                        payment_method=method, amount=amount, currency="PHP", return_url=return_url)
@@ -1214,20 +1945,156 @@ def checkout():
         return err("PayMongo could not start checkout. Confirm Subscriptions is enabled for this test account and try again.", 503)
 
 
+def subscription_payment_payload(payment):
+    sub = db.session.get(Subscription, payment.subscription_id)
+    family = db.session.get(Family, payment.family_id)
+    return {"id": payment.id, "subscription_id": payment.subscription_id,
+            "family": family.name if family else "Family", "plan": sub.plan if sub else "premium",
+            "period": sub.period if sub else "monthly", "amount": payment.amount,
+            "currency": payment.currency, "payment_method": payment.payment_method,
+            "reference": payment.reference, "status": payment.status,
+            "payment_mode": payment.payment_mode, "paid_at": payment.paid_at.isoformat() if payment.paid_at else None,
+            "created_at": payment.created_at.isoformat() if payment.created_at else None,
+            "start_date": sub.start_date.isoformat() if sub and sub.start_date else None,
+            "expires_at": sub.expires_at.isoformat() if sub and sub.expires_at else None,
+            "demo_test_outcomes": bool(payment.payment_mode == "demo" and APP_ENV in ("development", "test"))}
+
+
+@app.post("/api/subscriptions/verify")
+@fam
+def verify_live_subscription_payment():
+    if not g.u.is_owner:
+        return err("Only the family owner can verify the subscription payment", 403)
+    try:
+        subscription_id = int(body().get("subscription_id"))
+    except (TypeError, ValueError):
+        return err("Subscription reference is invalid")
+    local = Subscription.query.filter_by(id=subscription_id, family_id=g.f.id, payment_mode="live").first_or_404()
+    if not local.provider_reference or not local.payment_intent_id:
+        return err("Payment verification is not available for this subscription", 409)
+    try:
+        pi = paymongo_request("GET", f"/payment_intents/{local.payment_intent_id}").get("data", {}).get("attributes", {})
+        remote = paymongo_request("GET", f"/subscriptions/{local.provider_reference}").get("data", {}).get("attributes", {})
+    except PayMongoError as exc:
+        app.logger.warning("PayMongo payment verification failed (HTTP %s)", exc.status or "network")
+        return err("The payment provider could not verify this payment yet. Please retry shortly.", 503)
+    if pi.get("livemode") is not None and bool(pi["livemode"]) != os.environ.get("PAYMENT_PROVIDER_SECRET", "").startswith("sk_live_"):
+        return err("Payment mode did not match this server", 409)
+    provider_status = remote.get("status", local.status)
+    if pi.get("status") == "succeeded" and provider_status == "active":
+        apply_subscription_status(local, "active")
+        payment = SubscriptionPayment.query.filter_by(subscription_id=local.id, status="pending").first()
+        if payment:
+            payment.status = "succeeded"
+            payment.paid_at = datetime.utcnow()
+            payment.updated_at = datetime.utcnow()
+        db.session.commit()
+        return jsonify(ok=1, status="active", payment=subscription_payment_payload(payment) if payment else None)
+    if provider_status in ("incomplete_cancelled", "unpaid", "cancelled"):
+        apply_subscription_status(local, provider_status)
+        pending = SubscriptionPayment.query.filter_by(subscription_id=local.id, status="pending").first()
+        if pending:
+            pending.status = "failed" if provider_status != "cancelled" else "cancelled"
+        db.session.commit()
+        return jsonify(ok=1, status=local.status, payment=None)
+    return jsonify(ok=1, status="pending", payment=None), 202
+
+
+@app.post("/api/subscriptions/payments/<int:payment_id>/process")
+@fam
+def process_demo_subscription_payment(payment_id):
+    if not g.u.is_owner:
+        return err("Only the family owner can complete subscription checkout", 403)
+    if configured_payment_mode() != "demo":
+        return err("Simulated payments are disabled in this environment", 403)
+    payment = SubscriptionPayment.query.filter_by(id=payment_id, family_id=g.f.id).with_for_update().first_or_404()
+    if payment.payment_mode != "demo":
+        return err("This is not a simulated payment", 403)
+    if payment.status != "pending":
+        return jsonify(ok=1, payment=subscription_payment_payload(payment), duplicate=True)
+    outcome = body().get("outcome", "success")
+    allowed = {"success", "failed", "cancelled", "pending"}
+    if not isinstance(outcome, str) or outcome not in allowed:
+        return err("Choose a valid demo payment outcome")
+    if outcome in ("failed", "pending") and APP_ENV not in ("development", "test"):
+        return err("Failure and pending simulations are only available in development/test", 403)
+    sub = db.session.query(Subscription).filter_by(id=payment.subscription_id, family_id=g.f.id).with_for_update().first_or_404()
+    payment.updated_at = datetime.utcnow()
+    sub.updated_at = datetime.utcnow()
+    if outcome == "success":
+        previous = next((row for row in Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).all()
+                         if row.id != sub.id and subscription_entitled(row, "demo")), None)
+        today = app_today()
+        start = max(today, previous.expires_at) if previous and previous.expires_at else today
+        sub.start_date = start
+        sub.expires_at = add_subscription_period(start, sub.period)
+        sub.status = "active"
+        sub.cancelled_at = None
+        sub.renewal_preference = False
+        payment.status = "succeeded"
+        payment.paid_at = datetime.utcnow()
+        g.f.plan = "premium"
+    elif outcome == "failed":
+        payment.status = "failed"
+        sub.status = "failed"
+    elif outcome == "cancelled":
+        payment.status = "cancelled"
+        sub.status = "cancelled"
+        sub.cancelled_at = datetime.utcnow()
+    else:
+        payment.status = "pending"
+        sub.status = "pending_payment"
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Simulated subscription payment could not be recorded")
+        return err("Payment could not be recorded. You can safely retry checkout.", 500)
+    return jsonify(ok=1, payment=subscription_payment_payload(payment))
+
+
+@app.get("/api/subscriptions/payments")
+@fam
+def subscription_payment_history():
+    rows = SubscriptionPayment.query.filter_by(family_id=g.f.id).order_by(SubscriptionPayment.created_at.desc(),
+                                                                        SubscriptionPayment.id.desc()).limit(100).all()
+    return jsonify([subscription_payment_payload(row) for row in rows])
+
+
+@app.get("/api/subscriptions/payments/<int:payment_id>")
+@fam
+def subscription_payment_receipt(payment_id):
+    row = SubscriptionPayment.query.filter_by(id=payment_id, family_id=g.f.id).first_or_404()
+    return jsonify({**subscription_payment_payload(row), "demo_notice": ("DEMO PAYMENT — NO ACTUAL MONEY WAS CHARGED"
+                  if row.payment_mode == "demo" else None)})
+
+
 @app.get("/api/subscriptions/status")
 @fam
 def subscription_status():
-    local = Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).first()
+    sync_family_subscription(g.f)
+    rows = Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).all()
+    local = next((row for row in rows if subscription_entitled(row)), None) or (rows[0] if rows else None)
     if not local:
-        return jsonify(status="free", plan="free")
-    if local.provider_reference and os.environ.get("PAYMENT_PROVIDER_SECRET"):
+        return jsonify(status="free", plan="free", payment_mode=configured_payment_mode(), configured_mode=configured_payment_mode(), can_manage=bool(g.u.is_owner),
+                       active=False, payments=SubscriptionPayment.query.filter_by(family_id=g.f.id).count(),
+                       demo_test_outcomes=bool(configured_payment_mode() == "demo" and APP_ENV in ("development", "test")))
+    if local.provider_reference and configured_payment_mode() == "live" and os.environ.get("PAYMENT_PROVIDER_SECRET"):
         try:
             result = paymongo_request("GET", f"/subscriptions/{local.provider_reference}").get("data", {})
             apply_subscription_status(local, result.get("attributes", {}).get("status", local.status))
             db.session.commit()
         except PayMongoError as exc:
             app.logger.warning("PayMongo status refresh failed (HTTP %s)", exc.status or "network")
-    return jsonify(status=local.status, plan=local.plan, period=local.period, amount=local.amount)
+    return jsonify(status=local.status, plan=g.f.plan, period=local.period, amount=local.amount,
+                   active=sync_family_subscription(g.f), owner_id=local.owner_id,
+                   start_date=local.start_date.isoformat() if local.start_date else None,
+                   expires_at=local.expires_at.isoformat() if local.expires_at else None,
+                   cancelled_at=local.cancelled_at.isoformat() if local.cancelled_at else None,
+                   renewal_preference=bool(local.renewal_preference), payment_method=local.payment_method,
+                   payment_mode=local.payment_mode, configured_mode=configured_payment_mode(), can_manage=bool(g.u.is_owner),
+                   billing_history=SubscriptionPayment.query.filter_by(family_id=g.f.id).count(),
+                   demo_test_outcomes=bool(configured_payment_mode() == "demo" and APP_ENV in ("development", "test")))
 
 
 @app.post("/api/subscriptions/cancel")
@@ -1235,17 +2102,28 @@ def subscription_status():
 def subscription_cancel():
     if not g.u.is_owner:
         return err("Only the family owner can manage billing", 403)
-    local = Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).first()
-    if not local or not local.provider_reference or local.status not in ("active", "past_due", "incomplete", "pending_payment"):
+    rows = Subscription.query.filter_by(family_id=g.f.id).order_by(Subscription.id.desc()).all()
+    local = next((row for row in rows if subscription_entitled(row)), None) or next(
+        (row for row in rows if row.status in ("incomplete", "pending_payment") and row.payment_mode == configured_payment_mode()), None)
+    if not local or local.status not in ("active", "past_due", "incomplete", "pending_payment"):
         return err("There is no cancellable subscription", 404)
-    try:
-        paymongo_request("DELETE", f"/subscriptions/{local.provider_reference}")
-    except PayMongoError as exc:
-        app.logger.error("PayMongo cancellation failed (HTTP %s)", exc.status or "network")
-        return err("PayMongo could not cancel the subscription. Please try again.", 503)
-    apply_subscription_status(local, "cancelled")
+    if local.payment_mode == "live" and local.provider_reference:
+        try:
+            paymongo_request("DELETE", f"/subscriptions/{local.provider_reference}")
+        except PayMongoError as exc:
+            app.logger.error("PayMongo cancellation failed (HTTP %s)", exc.status or "network")
+            return err("PayMongo could not cancel the subscription. Please try again.", 503)
+    local.status = "cancelled"
+    local.cancelled_at = datetime.utcnow()
+    local.renewal_preference = False
+    local.updated_at = datetime.utcnow()
+    pending_payments = SubscriptionPayment.query.filter_by(subscription_id=local.id, status="pending").all()
+    for payment in pending_payments:
+        payment.status = "cancelled"
+    sync_family_subscription(g.f)
     db.session.commit()
-    return jsonify(ok=1, status="cancelled")
+    return jsonify(ok=1, status="cancelled", access_until=local.expires_at.isoformat() if local.expires_at else None,
+                   active=sync_family_subscription(g.f))
 
 
 @app.post("/webhooks/paymongo")
@@ -1290,7 +2168,8 @@ def paymongo_webhook():
         return err("PayMongo event ID is missing", 400)
     if WebhookEvent.query.filter_by(provider_event_id=event_id).first():
         return jsonify(ok=1, duplicate=True)
-    subscription_id = resource.get("id") if event_type.startswith("subscription.") else resource_attributes.get("resource_id")
+    subscription_id = (resource_attributes.get("resource_id")
+                       if event_type.startswith("subscription.invoice.") else resource.get("id"))
     local = Subscription.query.filter_by(provider_reference=subscription_id).first() if subscription_id else None
     try:
         if local:
@@ -1304,7 +2183,27 @@ def paymongo_webhook():
             if event_type == "subscription.updated":
                 provider_status = resource_attributes.get("status")
             if provider_status:
+                prior_expiry = local.expires_at
                 apply_subscription_status(local, provider_status)
+                payment = SubscriptionPayment.query.filter_by(subscription_id=local.id, status="pending").order_by(SubscriptionPayment.id.desc()).first()
+                if provider_status == "active":
+                    if payment:
+                        payment.status = "succeeded"
+                        payment.paid_at = datetime.utcnow()
+                        payment.updated_at = datetime.utcnow()
+                    elif event_type == "subscription.invoice.paid":
+                        paid_cents = resource_attributes.get("amount")
+                        paid_amount = int(round(paid_cents / 100)) if isinstance(paid_cents, (int, float)) else local.amount
+                        db.session.add(SubscriptionPayment(subscription_id=local.id, family_id=local.family_id,
+                            amount=paid_amount, currency=resource_attributes.get("currency", "PHP"),
+                            payment_method=local.payment_method or "card", reference=f"GST-PAYMONGO-{event_id}"[:80],
+                            status="succeeded", payment_mode="live", paid_at=datetime.utcnow()))
+                    if event_type == "subscription.invoice.paid" and prior_expiry:
+                        local.start_date = prior_expiry
+                        local.expires_at = add_subscription_period(prior_expiry, local.period)
+                elif provider_status in ("past_due", "unpaid", "incomplete_cancelled") and payment:
+                    payment.status = "failed"
+                    payment.updated_at = datetime.utcnow()
         db.session.add(WebhookEvent(provider_event_id=event_id))
         db.session.commit()
     except Exception:
@@ -1316,24 +2215,24 @@ def paymongo_webhook():
 
 def num(v):
     try:
-        x = float(v)
-    except (TypeError, ValueError):
-        x = 0
-    if not math.isfinite(x) or x <= 0:
+        x = Decimal(str(v)).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
+        x = ZERO_MONEY
+    if not x.is_finite() or x <= ZERO_MONEY:
         raise ValueError("Enter an amount greater than 0")
-    if x > 1_000_000_000:  # larger values overflow the dashboard percentage maths
+    if x > Decimal("1000000000"):
         raise ValueError("Enter an amount up to ₱1,000,000,000")
     return x
 
 
 def nonnegative_num(v):
     try:
-        x = float(v)
-    except (TypeError, ValueError):
+        x = Decimal(str(v)).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
         raise ValueError("Enter an opening balance of zero or more")
-    if not math.isfinite(x) or x < 0:
+    if not x.is_finite() or x < ZERO_MONEY:
         raise ValueError("Enter an opening balance of zero or more")
-    if x > 1_000_000_000:
+    if x > Decimal("1000000000"):
         raise ValueError("Enter an amount up to ₱1,000,000,000")
     return x
 
@@ -1403,12 +2302,12 @@ def pdate(s):
 def num0(v):
     """Like num(), but 0 is allowed (opening balances and balance corrections)."""
     try:
-        x = float(v)
-    except (TypeError, ValueError):
+        x = Decimal(str(v)).quantize(CENTAVO, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, TypeError, ValueError):
         raise ValueError("Enter a valid amount")
-    if not math.isfinite(x) or x < 0:
+    if not x.is_finite() or x < ZERO_MONEY:
         raise ValueError("Enter an amount of 0 or more")
-    if x > 1_000_000_000:
+    if x > Decimal("1000000000"):
         raise ValueError("Enter an amount up to ₱1,000,000,000")
     return x
 
@@ -1435,17 +2334,21 @@ def overdraft_error(wallet_id, amount, skip_tx_id=None):
         Tx.wallet_id == wallet.id, Tx.user_id == wallet.user_id, Tx.status == "approved")
     if skip_tx_id:
         q = q.filter(Tx.id != skip_tx_id)
-    totals = {kind: float(total or 0) for kind, total in q.group_by(Tx.kind)}
-    balance = (wallet.opening_balance or 0) + totals.get("income", 0.0) - totals.get("expense", 0.0)
-    if amount <= balance + 0.005:
+    totals = {kind: total or ZERO_MONEY for kind, total in q.group_by(Tx.kind)}
+    flow = wallet_sums().get(wallet.id, {})
+    balance = (wallet.opening_balance or ZERO_MONEY) + totals.get("income", ZERO_MONEY) - totals.get("expense", ZERO_MONEY)
+    balance += flow.get("transfer_in", ZERO_MONEY) - flow.get("transfer_out", ZERO_MONEY) + flow.get("adjustment", ZERO_MONEY)
+    if amount <= balance:
         return None
     return (f"{wallet.name} only has ₱{max(balance, 0):,.2f}. Lower the amount, choose another wallet, "
             f"or adjust the wallet's balance first.")
 
 
 def tx_row(r, members, wallet_names):
+    responsible_id = r.responsible_id
     return {"id": r.id, "kind": r.kind, "amount": r.amount, "category": r.category,
-            "note": r.note, "date": r.date.isoformat(), "member": members.get(r.user_id, "Family member"),
+            "note": r.note, "date": r.date.isoformat(), "member": members.get(responsible_id, "Shared household"),
+            "recorded_by": members.get(r.user_id, "Former family member"), "responsible_id": responsible_id,
             "status": r.status, "has_receipt": bool(r.receipt_data),
             "wallet_id": r.wallet_id if r.wallet_id in wallet_names else None, "wallet": wallet_names.get(r.wallet_id),
             "mine": r.user_id == g.u.id, "can_edit": bool(g.u.is_owner or r.user_id == g.u.id)}
@@ -1466,21 +2369,102 @@ def txs():
         kind = d["kind"]
         category = d.get("category") if isinstance(d.get("category"), str) else "Other"
         note = d.get("note") if isinstance(d.get("note"), str) else ""
-        wallet_id, problem = wallet_from(d, g.u.id)
+        if kind == "income":
+            source = d.get("source") if isinstance(d.get("source"), str) else ""
+            if source.strip():
+                note = " · ".join(x for x in (f"Source: {source.strip()}", note.strip()) if x)[:200]
+        new_income_wallet = None
+        if kind == "income" and d.get("wallet_id") == "new":
+            wallet_kind = d.get("new_wallet_kind", "cash")
+            if wallet_kind not in ("cash", "bank", "ewallet"):
+                return err("Choose cash, bank account, or e-wallet for the new destination")
+            if Wallet.query.filter_by(user_id=g.u.id, archived=False).count() >= MAX_WALLETS:
+                return err(f"An account can have up to {MAX_WALLETS} wallets")
+            try:
+                new_income_wallet = Wallet(user_id=g.u.id, kind=wallet_kind,
+                    **parse_wallet({"name": d.get("new_wallet_name", ""), "bank": d.get("new_wallet_bank", ""),
+                                    "opening_balance": 0}, wallet_kind))
+            except ValueError as e:
+                return err(str(e))
+            db.session.add(new_income_wallet)
+            db.session.flush()
+            wallet_id, problem = new_income_wallet.id, None
+        else:
+            wallet_id, problem = wallet_from(d, g.u.id)
+        if kind == "income" and not problem and not wallet_id:
+            return err("Choose a destination wallet for this income")
+        if kind == "income" and not problem and wallet_id and not Wallet.query.filter_by(id=wallet_id,user_id=g.u.id,archived=False).first():
+            return err("Choose one of your active wallets")
+        responsible_id = d.get("responsible_id", g.u.id)
+        try:
+            responsible_id = int(responsible_id)
+        except (TypeError, ValueError):
+            return err("Choose a family member for this expense")
+        if responsible_id != g.u.id and not can_manage_finances():
+            return err("Only a Parent or the family owner can record expenses for another member", 403)
+        if not User.query.filter_by(id=responsible_id, family_id=g.f.id).first():
+            return err("Choose a current family member")
         if not problem and kind == "expense" and not needs_approval(kind):
             problem = overdraft_error(wallet_id, amt)
         if problem:
             return err(problem)
-        row = Tx(family_id=g.f.id, user_id=g.u.id, kind=kind, amount=amt,
+        row = Tx(family_id=g.f.id, user_id=g.u.id, responsible_id=responsible_id, kind=kind, amount=amt,
                  category=(category or "Other")[:60], note=note[:200], date=tx_date,
                  status="pending" if needs_approval(kind) else "approved", wallet_id=wallet_id)
         problem = apply_receipt(row, d)
         if problem:
             return err(problem)
         db.session.add(row)
-        db.session.commit()
+        try:
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Transaction creation failed")
+            return err("Could not save this transaction. Please refresh and try again.", 500)
         return jsonify(ok=1, status=row.status)
-    rows = Tx.query.filter_by(family_id=g.f.id).order_by(Tx.date.desc(), Tx.id.desc()).limit(100)
+    rows = Tx.query.filter_by(family_id=g.f.id)
+    start_raw, end_raw = request.args.get("start"), request.args.get("end")
+    try:
+        start_date = date.fromisoformat(start_raw) if start_raw else None
+        end_date = date.fromisoformat(end_raw) if end_raw else None
+        if start_date and end_date and start_date > end_date: raise ValueError
+        if start_date: rows = rows.filter(Tx.date >= start_date)
+        if end_date: rows = rows.filter(Tx.date <= end_date)
+    except ValueError:
+        return err("Choose valid start and end dates")
+    if request.args.get("month") or request.args.get("year"):
+        try:
+            year = int(request.args.get("year", app_today().year)); month = int(request.args.get("month", app_today().month))
+            if year < 2000 or year > app_today().year + 1 or month < 1 or month > 12: raise ValueError
+            period_start = date(year, month, 1)
+            period_end = date(year + (month == 12), month % 12 + 1, 1)
+            rows = rows.filter(Tx.date >= period_start, Tx.date < period_end)
+        except (TypeError, ValueError):
+            return err("Choose a valid month and year")
+    kind = request.args.get("kind")
+    status = request.args.get("status")
+    category = request.args.get("category")
+    member_id = request.args.get("member_id", type=int)
+    wallet_raw = request.args.get("wallet_id")
+    wallet_id = None
+    if wallet_raw and wallet_raw != "none":
+        try:
+            wallet_id = int(wallet_raw)
+        except (TypeError, ValueError):
+            return err("Choose a valid wallet")
+    if kind in ("income", "expense"): rows = rows.filter(Tx.kind == kind)
+    if status in ("approved", "pending", "rejected"): rows = rows.filter(Tx.status == status)
+    if category: rows = rows.filter(Tx.category == category[:60])
+    if member_id:
+        if not User.query.filter_by(id=member_id, family_id=g.f.id).first(): return err("Family member not found", 404)
+        rows = rows.filter(Tx.responsible_id == member_id)
+    if wallet_raw == "none":
+        rows = rows.filter(Tx.wallet_id.is_(None))
+    elif wallet_id is not None:
+        wallet = Wallet.query.filter_by(id=wallet_id, user_id=g.u.id).first()
+        if not wallet: return err("Wallet not found", 404)
+        rows = rows.filter(Tx.wallet_id == wallet_id)
+    rows = rows.order_by(Tx.date.desc(), Tx.id.desc()).limit(500)
     members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
     wallet_names = {w.id: w.name for w in Wallet.query.filter_by(user_id=g.u.id)}
     return jsonify([tx_row(r, members, wallet_names) for r in rows])
@@ -1497,6 +2481,11 @@ def tx_detail(i):
         return err("Members can only edit or delete their own transactions", 403)
     if request.method == "DELETE":
         try:
+            audit=WalletReclassification.query.filter_by(transaction_id=row.id,status="active").first()
+            if audit:
+                wallet=Wallet.query.filter_by(id=audit.wallet_id,user_id=row.user_id).first()
+                if wallet: wallet.opening_balance=(wallet.opening_balance or ZERO_MONEY)+audit.amount
+                audit.status="voided"
             db.session.delete(row)
             db.session.commit()
         except Exception:
@@ -1506,6 +2495,10 @@ def tx_detail(i):
         return jsonify(ok=1)
     if request.method == "PUT":
         d = body()
+        audit=WalletReclassification.query.filter_by(transaction_id=row.id,status="active").first()
+        old_amount=row.amount
+        if audit and (d.get("kind")!="income" or ("wallet_id" in d and str(d.get("wallet_id"))!=str(audit.wallet_id))):
+            return err("A reclassified opening balance must stay as income in its original wallet. Delete it to reverse the correction.")
         try:
             row.amount = num(d.get("amount"))
             row.date = pdate(d.get("date"))
@@ -1516,13 +2509,42 @@ def tx_detail(i):
         category = d.get("category") if isinstance(d.get("category"), str) else "Other"
         note = d.get("note") if isinstance(d.get("note"), str) else ""
         row.kind, row.category, row.note = d["kind"], (category or "Other")[:60], note[:200]
+        if row.kind == "income":
+            source=d.get("source") if isinstance(d.get("source"),str) else ""
+            if source.strip():row.note=" · ".join(x for x in (f"Source: {source.strip()}",note.strip()) if x)[:200]
+        if "responsible_id" in d:
+            try:
+                responsible_id = int(d["responsible_id"])
+            except (TypeError, ValueError):
+                return err("Choose a family member")
+            if responsible_id != g.u.id and not can_manage_finances():
+                return err("Only a Parent or the family owner can assign another family member", 403)
+            if not User.query.filter_by(id=responsible_id, family_id=g.f.id).first():
+                return err("Choose a current family member")
+            row.responsible_id = responsible_id
         if "wallet_id" in d:
             wallet_id, problem = wallet_from(d, row.user_id)
             if problem:
                 db.session.rollback()
                 return err(problem)
             row.wallet_id = wallet_id
+        if row.kind == "income" and not row.wallet_id:
+            db.session.rollback()
+            return err("Choose a destination wallet for this income")
+        if row.kind == "income" and row.wallet_id and not Wallet.query.filter_by(
+                id=row.wallet_id,user_id=row.user_id,archived=False).first():
+            db.session.rollback()
+            return err("Choose one of your active wallets")
         row.status = "pending" if needs_approval(row.kind) else "approved"
+        if audit:
+            wallet=Wallet.query.filter_by(id=audit.wallet_id,user_id=row.user_id).first()
+            if not wallet:
+                db.session.rollback();return err("The original wallet is unavailable")
+            if row.amount>(wallet.opening_balance or ZERO_MONEY)+old_amount:
+                db.session.rollback();return err("The revised income exceeds the remaining opening funds")
+            wallet.opening_balance=(wallet.opening_balance or ZERO_MONEY)+old_amount-row.amount
+            audit.amount=row.amount
+            audit.original_date=row.date
         if row.kind == "expense" and row.status == "approved":
             problem = overdraft_error(row.wallet_id, row.amount, skip_tx_id=row.id)
             if problem:
@@ -1539,8 +2561,11 @@ def tx_detail(i):
             app.logger.exception("Transaction update failed")
             return err("Could not save these changes. Please refresh and try again.", 500)
         return jsonify(ok=1, status=row.status)
+    match=re.match(r"^Source:\s*([^·]+?)(?:\s*·\s*(.*))?$",row.note or "")
+    stored_source=match.group(1).strip() if match else ""
+    stored_note=(match.group(2) or "").strip() if match else row.note
     return jsonify(id=row.id, kind=row.kind, amount=row.amount, category=row.category,
-                   note=row.note, date=row.date.isoformat(), status=row.status, receipt_data=row.receipt_data,
+                   note=stored_note, source=stored_source, date=row.date.isoformat(), status=row.status, receipt_data=row.receipt_data,
                    wallet_id=row.wallet_id if row.user_id == g.u.id else None, mine=row.user_id == g.u.id)
 
 
@@ -1576,34 +2601,120 @@ def year_rows(y):
     return approved_tx().filter(Tx.date >= date(y, 1, 1), Tx.date <= date(y, 12, 31)).all()
 
 
+def wallet_period_snapshot(user_id, start, end):
+    """Reconcile private wallet balances to a half-open local-date reporting period."""
+    wallets = Wallet.query.filter_by(user_id=user_id, archived=False).order_by(Wallet.id).all()
+    ids = {w.id for w in wallets}
+    if not ids:
+        return {"beginning": ZERO_MONEY, "existing_added": ZERO_MONEY, "income": ZERO_MONEY,
+                "expense": ZERO_MONEY, "transfer_net": ZERO_MONEY, "adjustments": ZERO_MONEY,
+                "ending": ZERO_MONEY, "distribution": []}
+    created_dates = {}
+    for w in wallets:
+        created = w.created_at or datetime.combine(start, datetime.min.time())
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created_dates[w.id] = created.astimezone(APP_TIMEZONE).date()
+    opening_before = sum((w.opening_balance or ZERO_MONEY for w in wallets if created_dates[w.id] < start), ZERO_MONEY)
+    existing_added = sum((max(ZERO_MONEY, w.opening_balance or ZERO_MONEY)
+                          for w in wallets if start <= created_dates[w.id] < end), ZERO_MONEY)
+    txs = Tx.query.filter(Tx.user_id == user_id, Tx.status == "approved", Tx.wallet_id.in_(ids)).all()
+    def tx_net(rows):
+        return (sum((r.amount for r in rows if r.kind == "income"), ZERO_MONEY)
+                - sum((r.amount for r in rows if r.kind == "expense"), ZERO_MONEY))
+    before = [r for r in txs if r.date < start]
+    period = [r for r in txs if start <= r.date < end]
+    transfers = WalletTransfer.query.filter(db.or_(WalletTransfer.from_wallet_id.in_(ids),
+                                                   WalletTransfer.to_wallet_id.in_(ids))).all()
+    def transfer_net(rows):
+        return sum(((t.amount if t.to_wallet_id in ids else ZERO_MONEY)
+                    - (t.amount if t.from_wallet_id in ids else ZERO_MONEY) for t in rows), ZERO_MONEY)
+    before_transfers = [t for t in transfers if t.date < start]
+    period_transfers = [t for t in transfers if start <= t.date < end]
+    adjustments = WalletAdjustment.query.filter_by(user_id=user_id).filter(WalletAdjustment.wallet_id.in_(ids)).all()
+    before_adjustments = sum((a.amount for a in adjustments if a.date < start), ZERO_MONEY)
+    period_adjustments = sum((a.amount for a in adjustments if start <= a.date < end), ZERO_MONEY)
+    beginning = (opening_before + tx_net(before) + transfer_net(before_transfers) + before_adjustments).quantize(CENTAVO)
+    income = sum((r.amount for r in period if r.kind == "income"), ZERO_MONEY)
+    expense = sum((r.amount for r in period if r.kind == "expense"), ZERO_MONEY)
+    transfer_delta = transfer_net(period_transfers)
+    ending = (beginning + existing_added + income - expense + transfer_delta + period_adjustments).quantize(CENTAVO)
+    sums = wallet_sums(user_id)
+    distribution = [{"id": w.id, "name": w.name, "kind": w.kind,
+                     "balance": wallet_json(w, sums, {})["balance"]} for w in wallets]
+    return {"beginning": beginning, "existing_added": existing_added, "income": income,
+            "expense": expense, "transfer_net": transfer_delta, "adjustments": period_adjustments,
+            "ending": ending, "distribution": distribution}
+
+
 @app.get("/api/dashboard")
 @fam
 def dash():
     t = app_today()
+    try:
+        preset=request.args.get("period") or ("month_year" if (request.args.get("month") or request.args.get("year")) else "month")
+        if preset == "custom":
+            period_start=date.fromisoformat(request.args.get("start", ""))
+            period_end=date.fromisoformat(request.args.get("end", ""))+timedelta(days=1)
+            if period_end <= period_start or (period_end-period_start).days > 3660: raise ValueError
+            report_year,report_month=period_start.year,period_start.month
+        elif preset in ("month", "last_month", "year", "last_year"):
+            if preset == "month": report_year,report_month=t.year,t.month
+            elif preset == "last_month":
+                prior=date(t.year,t.month,1)-timedelta(days=1);report_year,report_month=prior.year,prior.month
+            elif preset == "year": report_year,report_month=t.year,1
+            else: report_year,report_month=t.year-1,1
+            period_start=date(report_year,report_month,1)
+            period_end=date(report_year+1,1,1) if preset in ("year","last_year") else date(report_year+(report_month==12),report_month%12+1,1)
+        else:
+            report_year=int(request.args.get("year",t.year));report_month=int(request.args.get("month",t.month))
+            if report_year<2000 or report_year>t.year+1 or report_month<1 or report_month>12:raise ValueError
+            period_start=date(report_year,report_month,1);period_end=date(report_year+(report_month==12),report_month%12+1,1)
+    except (TypeError,ValueError):return err("Choose a valid month and year")
     rows = approved_tx().order_by(Tx.date.desc(), Tx.id.desc()).all()
-    current = [r for r in rows if r.date.year == t.year and r.date.month == t.month]
+    current = [r for r in rows if period_start<=r.date<period_end]
     totals = summarize(current)
     categories = {}
     for row in current:
         if row.kind == "expense":
             categories[row.category] = categories.get(row.category, 0) + row.amount
     months = []
-    for offset in range(5, -1, -1):
-        index = t.year * 12 + t.month - 1 - offset
-        year, month = divmod(index, 12)
-        month += 1
-        summary = summarize([r for r in rows if r.date.year == year and r.date.month == month])
-        months.append({"label": date(year, month, 1).strftime("%b"),
-                       "income": summary["income"], "expense": summary["expense"]})
+    if preset in ("month","last_month","month_year"):
+        period_days=(period_end-period_start).days
+        for first_day in range(1,period_days+1,7):
+            bucket_start=period_start+timedelta(days=first_day-1)
+            bucket_end=min(period_start+timedelta(days=first_day+6),period_end)
+            bucket_rows=[r for r in current if bucket_start<=r.date<bucket_end]
+            summary=summarize(bucket_rows)
+            last_day=(bucket_end-timedelta(days=1)).day
+            months.append({"label":f"{first_day}–{last_day}","income":summary["income"],"expense":summary["expense"]})
+    else:
+        chart_start=period_start if preset=="custom" else date(report_year,1,1)
+        last_report_day=period_end-timedelta(days=1)
+        chart_end=(date(last_report_day.year+(last_report_day.month==12),last_report_day.month%12+1,1)
+                   if preset=="custom" else date(report_year+1,1,1))
+        month_cursor=date(chart_start.year,chart_start.month,1)
+        month_end=date(chart_end.year,chart_end.month,1)
+        month_dates=[]
+        while month_cursor<month_end and len(month_dates)<120:
+            month_dates.append(month_cursor)
+            month_cursor=date(month_cursor.year+(month_cursor.month==12),month_cursor.month%12+1,1)
+        for month_date in month_dates:
+            year,month=month_date.year,month_date.month
+            summary = summarize([r for r in rows if r.date.year == year and r.date.month == month
+                                 and chart_start <= r.date < chart_end])
+            months.append({"label": month_date.strftime("%b %y"),
+                           "income": summary["income"], "expense": summary["expense"]})
     goals = Goal.query.filter_by(family_id=g.f.id).all()
     saved, target = sum(x.saved for x in goals), sum(x.target for x in goals)
     members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
     wallet_data = wallet_overview()
+    wallet_period=wallet_period_snapshot(g.u.id,period_start,period_end)
     wallet_names = {w["id"]: w["name"] for w in wallet_data["wallets"]}
     recent = [{"kind": r.kind, "amount": r.amount, "category": r.category, "note": r.note,
-               "date": r.date.isoformat(), "member": members.get(r.user_id, "Family member"),
+               "date": r.date.isoformat(), "member": members.get(r.responsible_id, "Shared household"),
                "wallet": wallet_names.get(r.wallet_id)}
-              for r in rows[:6]]
+              for r in [x for x in rows if period_start<=x.date<period_end][:6]]
     bills = [{"id": b.id, "name": b.name, "amount": b.amount, "due": b.due.isoformat(),
               "overdue": b.due < t,
               "due_status": "overdue" if b.due < t else "due_today" if b.due == t else "upcoming"}
@@ -1617,50 +2728,72 @@ def dash():
                                "spent": spent, "percent": ratio,
                                "status": "exceeded" if ratio >= 100 else "approaching" if ratio >= 80 else "normal"})
     approvals = [{"id": r.id, "kind": r.kind, "amount": r.amount, "category": r.category, "note": r.note,
-                  "date": r.date.isoformat(), "member": members.get(r.user_id, "Family member"),
+                  "date": r.date.isoformat(), "member": members.get(r.responsible_id, "Shared household"),
                   "has_receipt": bool(r.receipt_data)}
                  for r in Tx.query.filter_by(family_id=g.f.id, status="pending").order_by(Tx.date.desc())] if can_manage_finances() else []
     totals.update(category_totals=categories, months=months, recent=recent, bills=bills,
                    budgets=budget_progress, approvals=approvals,
                    wallets=wallet_data["wallets"][:3], wallet_count=len(wallet_data["wallets"]),
                    wallet_totals=wallet_data["totals"],
+                   wallet_balance=wallet_data["totals"]["available"]-wallet_data["totals"]["owed"],
+                   wallet_period={"beginning_balance":wallet_period["beginning"],
+                                  "existing_funds_added":wallet_period["existing_added"],
+                                  "income":wallet_period["income"],"expense":wallet_period["expense"],
+                                  "transfer_net":wallet_period["transfer_net"],"adjustments":wallet_period["adjustments"],
+                                  "ending_balance":wallet_period["ending"]},
+                   wallet_distribution=wallet_period["distribution"],
                    savings={"saved": saved, "target": target,
                             "percent": min(100, round(saved * 100 / target)) if target else 0})
+    totals["selected"]={"year":report_year,"month":report_month}
+    if preset!="month_year":
+        totals["selected"].update(period=preset,start=period_start.isoformat(),
+                                  end=(period_end-timedelta(days=1)).isoformat())
     return jsonify(totals)
 
 
 @app.get("/api/reports")
 @fam
 def reports():
-    t = app_today()
-    rows = year_rows(t.year)
+    today = app_today()
+    try:
+        report_year = int(request.args.get("year", today.year))
+        report_month = int(request.args.get("month", today.month))
+        if report_year < 2000 or report_year > today.year + 1 or report_month < 1 or report_month > 12:
+            raise ValueError
+    except (TypeError, ValueError):
+        return err("Choose a valid month and year")
+    t = date(report_year, report_month, min(today.day, 28))
+    rows = approved_tx().filter(Tx.date >= date(report_year, 1, 1), Tx.date < date(report_year + 1, 1, 1)).all()
     goals = Goal.query.filter_by(family_id=g.f.id).all()
     tgt = sum(x.target for x in goals)
-    months = {m: summarize([r for r in rows if r.date.month == m]) for m in range(1, t.month + 1)}
-    month_rows = [r for r in rows if r.date.month == t.month and r.kind == "expense"]
+    months = {m: summarize([r for r in rows if r.date.month == m]) for m in range(1, 13)}
+    selected_rows = [r for r in rows if r.date.month == report_month]
+    month_rows = [r for r in selected_rows if r.kind == "expense"]
     category_totals = {}
     for row in month_rows:
         category_totals[row.category] = category_totals.get(row.category, 0) + row.amount
     advanced = None
     if premium():
-        first = t.replace(day=1)
+        first = date(report_year, report_month, 1)
         prev_first = (first - timedelta(days=1)).replace(day=1)
         last_month, by_member = {}, {}
         for r in approved_tx().filter(Tx.kind == "expense", Tx.date >= prev_first, Tx.date < first):
             last_month[r.category] = last_month.get(r.category, 0) + r.amount
         members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
         for r in month_rows:
-            name = members.get(r.user_id, "Family member")
+            name = members.get(r.responsible_id, "Shared household")
             by_member[name] = by_member.get(name, 0) + r.amount
         days_in_month = ((first + timedelta(days=32)).replace(day=1) - first).days
-        daily = sum(category_totals.values()) / t.day
+        elapsed_days = today.day if (report_year,report_month)==(today.year,today.month) else days_in_month
+        daily = sum(category_totals.values()) / max(1, elapsed_days)
         advanced = {"daily_average": daily, "projected": daily * days_in_month,
                     "last_month": last_month, "last_month_total": sum(last_month.values()),
                     "by_member": by_member}
-    return jsonify(month=summarize([r for r in rows if r.date.month == t.month]),
+    return jsonify(month=summarize(selected_rows),
                    year=summarize(rows), months=months,
                    category_totals=category_totals, advanced=advanced,
-                   savings=round(sum(x.saved for x in goals) * 100 / tgt) if tgt else 0)
+                   savings=round(sum(x.saved for x in goals) * 100 / tgt) if tgt else 0,
+                   selected={"year":report_year,"month":report_month})
 
 
 def csv_cell(v):
@@ -1797,7 +2930,7 @@ def goal_detail(i):
             target = num(d.get("target"))
         except ValueError as e:
             return err(str(e))
-        if target + 0.005 < goal.saved:
+        if target < goal.saved:
             return err(f"The target can't be less than the ₱{goal.saved:,.2f} already saved")
         goal.name, goal.target = name.strip()[:120], target
         db.session.commit()
@@ -1825,7 +2958,7 @@ def goal_add(i):
     remaining = max(0, round(goal.target - goal.saved, 2))
     if remaining <= 0:
         return err("This savings goal has already been reached", 409)
-    if amount > remaining + 0.005:
+    if amount > remaining:
         return err(f"You can add up to ₱{remaining:,.2f} to this goal", 409)
     note = d.get("note") if isinstance(d.get("note"), str) else ""
     contribution = GoalContribution(family_id=g.f.id, goal_id=goal.id, user_id=g.u.id,
@@ -1897,15 +3030,30 @@ def budget_detail(i):
 
 # ---------- Bank wallets: Cash Wallet and Card Wallet (one set per user account) ----------
 
-def wallet_sums(since=None):
+def wallet_sums(user_id=None, since=None):
     """{wallet_id: {"income": x, "expense": y}} for the signed-in account's approved, wallet-linked transactions."""
+    user_id=user_id or g.u.id
     q = db.session.query(Tx.wallet_id, Tx.kind, db.func.sum(Tx.amount)).filter(
-        Tx.user_id == g.u.id, Tx.status == "approved", Tx.wallet_id.isnot(None))
+        Tx.user_id == user_id, Tx.status == "approved", Tx.wallet_id.isnot(None))
     if since:
         q = q.filter(Tx.date >= since)
     out = {}
     for wid, kind, total in q.group_by(Tx.wallet_id, Tx.kind):
-        out.setdefault(wid, {"income": 0.0, "expense": 0.0})[kind] = float(total or 0)
+        out.setdefault(wid, {"income": ZERO_MONEY, "expense": ZERO_MONEY})[kind] = total or ZERO_MONEY
+    owned_wallet_ids = [w.id for w in Wallet.query.filter_by(user_id=user_id).all()]
+    transfers = WalletTransfer.query.filter(db.or_(WalletTransfer.from_wallet_id.in_(owned_wallet_ids),
+                                                   WalletTransfer.to_wallet_id.in_(owned_wallet_ids))) if owned_wallet_ids else []
+    for t in transfers:
+        if since and t.date < since:
+            continue
+        if t.from_wallet_id in owned_wallet_ids:
+            out.setdefault(t.from_wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["transfer_out"] = out.setdefault(t.from_wallet_id, {}).get("transfer_out", ZERO_MONEY) + t.amount
+        if t.to_wallet_id in owned_wallet_ids:
+            out.setdefault(t.to_wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["transfer_in"] = out.setdefault(t.to_wallet_id, {}).get("transfer_in", ZERO_MONEY) + t.amount
+    for a in WalletAdjustment.query.filter_by(user_id=user_id):
+        if since and a.date < since:
+            continue
+        out.setdefault(a.wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["adjustment"] = out.setdefault(a.wallet_id, {}).get("adjustment", ZERO_MONEY) + a.amount
     return out
 
 
@@ -1915,28 +3063,33 @@ def is_credit(w):
 
 def wallet_json(w, sums, month_sums):
     s, m = sums.get(w.id, {}), month_sums.get(w.id, {})
-    income, expense = s.get("income", 0.0), s.get("expense", 0.0)
-    balance = round((w.opening_balance or 0) + income - expense, 2)
-    out = {"id": w.id, "kind": w.kind, "name": w.name, "bank": w.bank, "card_type": w.card_type,
+    income, expense = s.get("income", ZERO_MONEY), s.get("expense", ZERO_MONEY)
+    balance = ((w.opening_balance or ZERO_MONEY) + income - expense + s.get("transfer_in", ZERO_MONEY)
+                    - s.get("transfer_out", ZERO_MONEY) + s.get("adjustment", ZERO_MONEY)).quantize(CENTAVO)
+    out = {"id": w.id, "kind": w.kind, "name": w.name, "bank": w.bank, "opening_balance": w.opening_balance,
+           "description": w.description, "archived": bool(w.archived), "card_type": w.card_type,
            "last4": w.last4, "credit_limit": w.credit_limit, "balance": balance,
            "income": income, "expense": expense,
-           "month_income": m.get("income", 0.0), "month_expense": m.get("expense", 0.0)}
+           "month_income": m.get("income", ZERO_MONEY), "month_expense": m.get("expense", ZERO_MONEY)}
     if is_credit(w):
-        out["owed"] = round(max(0.0, -balance), 2)
-        out["available"] = round(max(0.0, w.credit_limit + balance), 2) if w.credit_limit else None
+        out["owed"] = max(ZERO_MONEY, -balance).quantize(CENTAVO)
+        out["available"] = max(ZERO_MONEY, w.credit_limit + balance).quantize(CENTAVO) if w.credit_limit else None
     return out
 
 
 def wallet_overview():
     """The signed-in account's wallets (cash first) with live balances, plus totals."""
     sums, month_sums = wallet_sums(), wallet_sums(app_today().replace(day=1))
-    rows = sorted(Wallet.query.filter_by(user_id=g.u.id).all(), key=lambda w: (w.kind != "cash", w.id))
+    rows = sorted(Wallet.query.filter_by(user_id=g.u.id, archived=False).all(), key=lambda w: (w.kind != "cash", w.id))
     wallets = [wallet_json(w, sums, month_sums) for w in rows]
     cash = sum(w["balance"] for w in wallets if w["kind"] == "cash")
+    bank = sum(w["balance"] for w in wallets if w["kind"] == "bank")
+    ewallet = sum(w["balance"] for w in wallets if w["kind"] == "ewallet")
     debit = sum(w["balance"] for w in wallets if w["kind"] == "card" and w["card_type"] != "credit")
     owed = sum(w["owed"] for w in wallets if w["card_type"] == "credit" and w["kind"] == "card")
-    return {"wallets": wallets, "totals": {"cash": round(cash, 2), "debit": round(debit, 2),
-                                           "available": round(cash + debit, 2), "owed": round(owed, 2)}}
+    return {"wallets": wallets, "totals": {"cash": round(cash, 2), "bank": round(bank, 2),
+                                           "ewallet": round(ewallet, 2), "debit": round(debit, 2),
+                                           "available": round(cash + bank + ewallet + debit, 2), "owed": round(owed, 2)}}
 
 
 def parse_wallet(d, kind, with_balance=True):
@@ -1948,10 +3101,15 @@ def parse_wallet(d, kind, with_balance=True):
     if len(name) > 80:
         raise ValueError("Wallet name must be 80 characters or fewer")
     out = {"name": name}
+    description = d.get("description") if isinstance(d.get("description"), str) else ""
+    out["description"] = description.strip()[:200] or None
     raw = d.get("opening_balance")
-    amount = 0.0 if raw in (None, "") else num0(raw)
-    if kind == "cash":
+    amount = ZERO_MONEY if raw in (None, "") else num0(raw)
+    if kind in ("cash", "bank", "ewallet"):
         out.update(bank=None, card_type=None, last4=None, credit_limit=None)
+        if kind in ("bank", "ewallet"):
+            provider = d.get("bank") if isinstance(d.get("bank"), str) else ""
+            out["bank"] = provider.strip()[:80] or None
         if with_balance:
             out["opening_balance"] = amount
         return out
@@ -1981,17 +3139,74 @@ def wallets():
     if request.method == "POST":
         d = body()
         kind = d.get("kind")
-        if kind not in ("cash", "card"):
-            return err("Choose a cash wallet or a card")
-        if Wallet.query.filter_by(user_id=g.u.id).count() >= MAX_WALLETS:
+        if kind not in ("cash", "card", "bank", "ewallet"):
+            return err("Choose cash, bank account, e-wallet, or card")
+        if Wallet.query.filter_by(user_id=g.u.id, archived=False).count() >= MAX_WALLETS:
             return err(f"An account can have up to {MAX_WALLETS} wallets")
         try:
             fields = parse_wallet(d, kind)
         except ValueError as e:
             return err(str(e))
-        wallet = Wallet(user_id=g.u.id, kind=kind, **fields)
-        db.session.add(wallet)
-        db.session.commit()
+        is_credit_card = kind == "card" and fields.get("card_type") == "credit"
+        funding = d.get("funding_source", "existing") if not is_credit_card else "existing"
+        if funding not in ("existing", "income", "transfer"):
+            return err("Choose existing funds, new income, or a wallet transfer")
+        amount = fields.pop("opening_balance", ZERO_MONEY)
+        if funding != "existing" and amount <= ZERO_MONEY:
+            return err("Enter the amount to add to this wallet")
+        wallet = Wallet(user_id=g.u.id, kind=kind, **fields,
+                        opening_balance=(amount if funding == "existing" else ZERO_MONEY))
+        try:
+            with db.session.begin_nested():
+                db.session.add(wallet)
+                db.session.flush()
+                if funding == "income":
+                    try:
+                        if not d.get("income_date"): raise ValueError("Enter the date this income was received")
+                        income_date = pdate(d.get("income_date"))
+                        responsible_id = int(d.get("responsible_id", g.u.id))
+                    except (ValueError, TypeError) as e:
+                        raise ValueError(str(e) or "Choose a family member")
+                    category = d.get("income_category", "Other")
+                    source = d.get("income_source", "")
+                    note = d.get("income_note", "")
+                    if category not in ("Salary", "Allowance", "Business", "Gift", "Other"):
+                        raise ValueError("Choose a valid income category")
+                    if not isinstance(source,str) or not source.strip() or len(source)>100:
+                        raise ValueError("Enter an income source up to 100 characters")
+                    if responsible_id != g.u.id and not can_manage_finances():
+                        raise ValueError("Only a Parent or family owner can record income for another member")
+                    if not User.query.filter_by(id=responsible_id, family_id=g.f.id).first():
+                        raise ValueError("Choose a current family member")
+                    details = " · ".join(x for x in ((f"Source: {source.strip()}" if isinstance(source,str) and source.strip() else ""),
+                                                        (note.strip() if isinstance(note,str) else "")) if x)[:200]
+                    db.session.add(Tx(family_id=g.f.id, user_id=g.u.id, responsible_id=responsible_id,
+                                      kind="income", amount=amount, category=category,
+                                      note=details, date=income_date, status="approved", wallet_id=wallet.id))
+                elif funding == "transfer":
+                    try:
+                        source_id = int(d.get("from_wallet_id"))
+                        transfer_date = pdate(d.get("transfer_date"))
+                    except (ValueError, TypeError) as e:
+                        raise ValueError(str(e) or "Choose a source wallet")
+                    source_wallet = Wallet.query.filter_by(id=source_id, user_id=g.u.id, archived=False).first()
+                    if not source_wallet or source_wallet.id == wallet.id:
+                        raise ValueError("Choose one of your other active wallets")
+                    problem = overdraft_error(source_wallet.id, amount)
+                    if problem:
+                        raise ValueError(problem)
+                    db.session.add(WalletTransfer(family_id=g.f.id, user_id=g.u.id,
+                                      from_wallet_id=source_wallet.id, to_wallet_id=wallet.id,
+                                      amount=amount, fee=ZERO_MONEY, date=transfer_date,
+                                      note="Opening transfer"))
+            db.session.commit()
+        except ValueError as e:
+            db.session.rollback()
+            return err(str(e))
+        except Exception:
+            db.session.rollback()
+            app.logger.exception("Wallet creation failed")
+            return err("Could not create the wallet. No funds were moved.", 500)
         return jsonify(ok=1, id=wallet.id)
     return jsonify(wallet_overview())
 
@@ -2001,9 +3216,8 @@ def wallets():
 def wallet_detail(i):
     wallet = own_wallet(i)
     if request.method == "DELETE":
-        # The transactions stay in the family's history; they just stop pointing at this wallet.
-        Tx.query.filter_by(user_id=g.u.id, wallet_id=wallet.id).update({"wallet_id": None})
-        db.session.delete(wallet)
+        # Keep the wallet and its transaction links for historical records.
+        wallet.archived = True
         db.session.commit()
         return jsonify(ok=1)
     if request.method == "PUT":
@@ -2019,7 +3233,40 @@ def wallet_detail(i):
     members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
     rows = Tx.query.filter_by(user_id=g.u.id, wallet_id=wallet.id).order_by(Tx.date.desc(), Tx.id.desc()).limit(30)
     out["transactions"] = [tx_row(r, members, {wallet.id: wallet.name}) for r in rows]
+    out["reclassifications"] = [{"id": a.id,"amount":a.amount,"date":a.original_date.isoformat(),
+                                 "reason":a.reason,"status":a.status}
+                                for a in WalletReclassification.query.filter_by(wallet_id=wallet.id,user_id=g.u.id).order_by(WalletReclassification.created_at.desc()).limit(30)]
     return jsonify(out)
+
+
+@app.post("/api/wallets/<int:i>/reclassify-opening")
+@fam
+def wallet_reclassify_opening(i):
+    wallet=own_wallet(i);d=body()
+    if is_credit(wallet):return err("Credit card balances cannot be reclassified as income")
+    try:
+        amount=num(d.get("amount"));income_date=pdate(d.get("date"));responsible_id=int(d.get("responsible_id",g.u.id))
+    except (ValueError,TypeError) as e:return err(str(e) or "Enter valid income details")
+    if amount>(wallet.opening_balance or ZERO_MONEY):return err("That amount is larger than the remaining opening balance")
+    category=d.get("category","Other");source=d.get("source","");note=d.get("note","")
+    if category not in ("Salary","Allowance","Business","Gift","Other"):return err("Choose a valid income category")
+    if not isinstance(source,str) or not source.strip() or len(source)>100:return err("Enter the income source")
+    if responsible_id!=g.u.id and not can_manage_finances():return err("Only a Parent or family owner can record income for another member",403)
+    if not User.query.filter_by(id=responsible_id,family_id=g.f.id).first():return err("Choose a current family member")
+    note=" · ".join(x for x in (f"Source: {source.strip()}",(note.strip() if isinstance(note,str) else "")) if x)[:200]
+    try:
+        with db.session.begin_nested():
+            wallet.opening_balance=(wallet.opening_balance-amount).quantize(CENTAVO)
+            row=Tx(family_id=g.f.id,user_id=g.u.id,responsible_id=responsible_id,kind="income",amount=amount,
+                   category=category,note=note,date=income_date,status="approved",wallet_id=wallet.id)
+            db.session.add(row);db.session.flush()
+            db.session.add(WalletReclassification(family_id=g.f.id,user_id=g.u.id,wallet_id=wallet.id,
+                transaction_id=row.id,amount=amount,original_date=income_date,reason=note))
+        db.session.commit()
+    except Exception:
+        db.session.rollback();app.logger.exception("Opening balance reclassification failed")
+        return err("Could not reclassify these funds. The wallet balance was not changed.",500)
+    return jsonify(ok=1,transaction_id=row.id)
 
 
 @app.post("/api/wallets/<int:i>/adjust")
@@ -2027,15 +3274,82 @@ def wallet_detail(i):
 def wallet_adjust(i):
     """Correct a wallet to match reality: cash/debit balance, or the amount currently owed on a credit card."""
     wallet = own_wallet(i)
+    d = body()
     try:
-        target = num0(body().get("amount"))
+        target = num0(d.get("amount"))
     except ValueError as e:
         return err(str(e))
-    s = wallet_sums().get(wallet.id, {})
-    flow = s.get("income", 0.0) - s.get("expense", 0.0)
-    wallet.opening_balance = round((-target if is_credit(wallet) else target) - flow, 2)
+    reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
+    if not reason.strip():
+        return err("Enter a reason for this adjustment")
+    current = wallet_json(wallet, wallet_sums(), {})["balance"]
+    desired = -target if is_credit(wallet) else target
+    adjustment_date = pdate(d.get("date"))
+    db.session.add(WalletAdjustment(family_id=g.f.id, user_id=g.u.id, wallet_id=wallet.id,
+                                    amount=(desired-current).quantize(CENTAVO), reason=reason.strip()[:200], date=adjustment_date))
     db.session.commit()
     return jsonify(ok=1)
+
+
+@app.get("/api/wallets/<int:i>/adjustments")
+@fam
+def wallet_adjustments(i):
+    own_wallet(i)
+    rows = WalletAdjustment.query.filter_by(wallet_id=i, user_id=g.u.id).order_by(
+        WalletAdjustment.date.desc(), WalletAdjustment.id.desc()).limit(100)
+    return jsonify([{"id": a.id, "amount": a.amount, "reason": a.reason,
+                     "date": a.date.isoformat(), "member": g.u.name} for a in rows])
+
+
+@app.route("/api/wallet-transfers", methods=["GET", "POST"])
+@fam
+def wallet_transfers():
+    if request.method == "GET":
+        ids = [w.id for w in Wallet.query.filter_by(user_id=g.u.id).all()]
+        rows = WalletTransfer.query.filter(db.or_(WalletTransfer.user_id == g.u.id,
+                                                  WalletTransfer.from_wallet_id.in_(ids),
+                                                  WalletTransfer.to_wallet_id.in_(ids))).order_by(WalletTransfer.date.desc(), WalletTransfer.id.desc()).limit(100) if ids else WalletTransfer.query.filter_by(user_id=g.u.id).order_by(WalletTransfer.date.desc(), WalletTransfer.id.desc()).limit(100)
+        names = {w.id: w.name for w in Wallet.query.filter_by(user_id=g.u.id).all()}
+        return jsonify([{"id": t.id, "from_wallet_id": t.from_wallet_id, "to_wallet_id": t.to_wallet_id,
+                         "from_wallet": names.get(t.from_wallet_id, "Family wallet"), "to_wallet": names.get(t.to_wallet_id, "Family wallet"),
+                         "amount": t.amount, "fee": t.fee, "date": t.date.isoformat(), "note": t.note}
+                        for t in rows])
+    d = body()
+    key = d.get("request_key") if isinstance(d.get("request_key"), str) else secrets.token_urlsafe(24)
+    prior = WalletTransfer.query.filter_by(request_key=key).first()
+    if prior:
+        if prior.user_id != g.u.id:
+            return err("Transfer request key is already used", 409)
+        return jsonify(ok=1, id=prior.id, duplicate=1)
+    try:
+        source_id, target_id = int(d.get("from_wallet_id")), int(d.get("to_wallet_id"))
+        amount, fee, transfer_date = num(d.get("amount")), num0(d.get("fee", 0)), pdate(d.get("date"))
+    except (ValueError, TypeError) as e:
+        return err(str(e) or "Choose valid wallets and amounts")
+    if source_id == target_id:
+        return err("Choose two different wallets")
+    source, target = Wallet.query.filter_by(id=source_id, user_id=g.u.id, archived=False).first(), Wallet.query.filter_by(id=target_id, user_id=g.u.id, archived=False).first()
+    if not source or not target:
+        return err("Choose two of your active wallets")
+    problem = overdraft_error(source.id, amount + fee)
+    if problem:
+        return err(problem)
+    note = d.get("note") if isinstance(d.get("note"), str) else ""
+    try:
+        with db.session.begin_nested():
+            row = WalletTransfer(family_id=g.f.id, user_id=g.u.id, from_wallet_id=source.id,
+                                 to_wallet_id=target.id, amount=amount, fee=fee, date=transfer_date,
+                                 note=note[:200], request_key=key[:80])
+            db.session.add(row)
+            if fee:
+                db.session.add(Tx(family_id=g.f.id, user_id=g.u.id, wallet_id=source.id, kind="expense",
+                                  amount=fee, category="Bank fees", note="Transfer fee", date=transfer_date))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Wallet transfer failed")
+        return err("Could not complete the transfer. No wallet balance was changed.", 500)
+    return jsonify(ok=1, id=row.id)
 
 
 if __name__ == "__main__":
