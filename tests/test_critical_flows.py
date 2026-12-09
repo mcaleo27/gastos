@@ -5,6 +5,7 @@ from unittest.mock import patch
 from datetime import date
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
+from sqlalchemy.dialects import postgresql
 
 os.environ["APP_ENV"] = "test"
 os.environ["DATABASE_URL"] = "sqlite:///:memory:"
@@ -852,6 +853,58 @@ class CriticalFlowTests(unittest.TestCase):
         self.assertEqual(by_type["ewallet"]["balance"], 1500)
         self.assertEqual(overview["totals"]["available"], 21500)
         self.assertEqual(self.client.get("/api/dashboard", headers=self.owner_headers).json["income"], 0)
+
+    def test_dashboard_and_wallet_month_sums_use_integer_user_and_bounded_date_filters(self):
+        today = gastos.app_today()
+        month_start = today.replace(day=1)
+        next_month = (month_start + timedelta(days=32)).replace(day=1)
+        previous_month = month_start - timedelta(days=1)
+        wallet_id = self.client.post("/api/wallets", headers=self.owner_headers, json={
+            "kind": "cash", "name": "Cash", "opening_balance": 100,
+        }).json["id"]
+        owner_id = self.client.get("/api/me", headers=self.owner_headers).json["id"]
+        with gastos.app.app_context():
+            owner = gastos.db.session.get(gastos.User, owner_id)
+            gastos.db.session.add_all([
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="income", amount=40,
+                          category="Other", date=previous_month, status="approved", wallet_id=wallet_id),
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="income", amount=100,
+                          category="Salary", date=month_start, status="approved", wallet_id=wallet_id),
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="expense", amount=30,
+                          category="Food", date=today, status="approved", wallet_id=wallet_id),
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="expense", amount=70,
+                          category="Food", date=next_month, status="approved", wallet_id=wallet_id),
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="income", amount=500,
+                          category="Other", date=today, status="pending", wallet_id=wallet_id),
+                gastos.Tx(family_id=owner.family_id, user_id=owner_id, kind="expense", amount=900,
+                          category="Food", date=today, status="rejected", wallet_id=wallet_id),
+            ])
+            gastos.db.session.commit()
+
+        dashboard = self.client.get(
+            f"/api/dashboard?month={today.month}&year={today.year}", headers=self.owner_headers)
+        self.assertEqual(dashboard.status_code, 200, dashboard.json)
+        self.assertEqual((dashboard.json["income"], dashboard.json["expense"]), (100, 30))
+        self.assertEqual(dashboard.json["wallet_totals"]["available"], 140)
+
+        overview = self.client.get("/api/wallets", headers=self.owner_headers)
+        self.assertEqual(overview.status_code, 200, overview.json)
+        wallet = next(row for row in overview.json["wallets"] if row["id"] == wallet_id)
+        self.assertEqual((wallet["month_income"], wallet["month_expense"]), (100, 30))
+
+        # The same integer-user/date-bound query shape must compile with PostgreSQL's dialect.
+        with gastos.app.app_context():
+            query = gastos.db.session.query(gastos.Tx.wallet_id).filter(
+                gastos.Tx.user_id == owner_id,
+                gastos.Tx.status == "approved",
+                gastos.Tx.date >= month_start,
+                gastos.Tx.date < next_month,
+            )
+            compiled = query.statement.compile(dialect=postgresql.dialect())
+        params = list(compiled.params.values())
+        self.assertIn(owner_id, params)
+        self.assertIn(month_start, params)
+        self.assertIn(next_month, params)
 
     def test_existing_funds_wallet_adds_to_balance_but_not_income_and_expenses_reconcile(self):
         today=gastos.app_today()

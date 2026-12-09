@@ -1362,7 +1362,7 @@ def process_due_allowances(family_id=None, today=None):
             member=User.query.filter_by(id=allocation.member_id,family_id=allocation.family_id).first()
             if not source or not target or not creator or not member:
                 period.status="insufficient";db.session.commit();break
-            balance=wallet_json(source,wallet_sums(source.user_id),{})["balance"]
+            balance=wallet_json(source,wallet_sums(user_id=source.user_id),{})["balance"]
             if balance<allocation.amount:
                 period.status="insufficient";db.session.commit();break
             transfer=WalletTransfer(family_id=allocation.family_id,user_id=allocation.created_by,
@@ -2335,7 +2335,7 @@ def overdraft_error(wallet_id, amount, skip_tx_id=None):
     if skip_tx_id:
         q = q.filter(Tx.id != skip_tx_id)
     totals = {kind: total or ZERO_MONEY for kind, total in q.group_by(Tx.kind)}
-    flow = wallet_sums().get(wallet.id, {})
+    flow = wallet_sums(user_id=g.u.id).get(wallet.id, {})
     balance = (wallet.opening_balance or ZERO_MONEY) + totals.get("income", ZERO_MONEY) - totals.get("expense", ZERO_MONEY)
     balance += flow.get("transfer_in", ZERO_MONEY) - flow.get("transfer_out", ZERO_MONEY) + flow.get("adjustment", ZERO_MONEY)
     if amount <= balance:
@@ -2639,7 +2639,7 @@ def wallet_period_snapshot(user_id, start, end):
     expense = sum((r.amount for r in period if r.kind == "expense"), ZERO_MONEY)
     transfer_delta = transfer_net(period_transfers)
     ending = (beginning + existing_added + income - expense + transfer_delta + period_adjustments).quantize(CENTAVO)
-    sums = wallet_sums(user_id)
+    sums = wallet_sums(user_id=user_id)
     distribution = [{"id": w.id, "name": w.name, "kind": w.kind,
                      "balance": wallet_json(w, sums, {})["balance"]} for w in wallets]
     return {"beginning": beginning, "existing_added": existing_added, "income": income,
@@ -2709,7 +2709,7 @@ def dash():
     saved, target = sum(x.saved for x in goals), sum(x.target for x in goals)
     members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
     wallet_data = wallet_overview()
-    wallet_period=wallet_period_snapshot(g.u.id,period_start,period_end)
+    wallet_period=wallet_period_snapshot(user_id=g.u.id, start=period_start, end=period_end)
     wallet_names = {w["id"]: w["name"] for w in wallet_data["wallets"]}
     recent = [{"kind": r.kind, "amount": r.amount, "category": r.category, "note": r.note,
                "date": r.date.isoformat(), "member": members.get(r.responsible_id, "Shared household"),
@@ -3030,13 +3030,15 @@ def budget_detail(i):
 
 # ---------- Bank wallets: Cash Wallet and Card Wallet (one set per user account) ----------
 
-def wallet_sums(user_id=None, since=None):
-    """{wallet_id: {"income": x, "expense": y}} for the signed-in account's approved, wallet-linked transactions."""
-    user_id=user_id or g.u.id
+def wallet_sums(user_id=None, since=None, until=None):
+    """Aggregate one user's wallet activity, optionally within the half-open [since, until) date range."""
+    user_id = g.u.id if user_id is None else user_id
     q = db.session.query(Tx.wallet_id, Tx.kind, db.func.sum(Tx.amount)).filter(
         Tx.user_id == user_id, Tx.status == "approved", Tx.wallet_id.isnot(None))
     if since:
         q = q.filter(Tx.date >= since)
+    if until:
+        q = q.filter(Tx.date < until)
     out = {}
     for wid, kind, total in q.group_by(Tx.wallet_id, Tx.kind):
         out.setdefault(wid, {"income": ZERO_MONEY, "expense": ZERO_MONEY})[kind] = total or ZERO_MONEY
@@ -3046,12 +3048,16 @@ def wallet_sums(user_id=None, since=None):
     for t in transfers:
         if since and t.date < since:
             continue
+        if until and t.date >= until:
+            continue
         if t.from_wallet_id in owned_wallet_ids:
             out.setdefault(t.from_wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["transfer_out"] = out.setdefault(t.from_wallet_id, {}).get("transfer_out", ZERO_MONEY) + t.amount
         if t.to_wallet_id in owned_wallet_ids:
             out.setdefault(t.to_wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["transfer_in"] = out.setdefault(t.to_wallet_id, {}).get("transfer_in", ZERO_MONEY) + t.amount
     for a in WalletAdjustment.query.filter_by(user_id=user_id):
         if since and a.date < since:
+            continue
+        if until and a.date >= until:
             continue
         out.setdefault(a.wallet_id, {"income": ZERO_MONEY, "expense": ZERO_MONEY})["adjustment"] = out.setdefault(a.wallet_id, {}).get("adjustment", ZERO_MONEY) + a.amount
     return out
@@ -3079,7 +3085,11 @@ def wallet_json(w, sums, month_sums):
 
 def wallet_overview():
     """The signed-in account's wallets (cash first) with live balances, plus totals."""
-    sums, month_sums = wallet_sums(), wallet_sums(app_today().replace(day=1))
+    today = app_today()
+    month_start = today.replace(day=1)
+    month_end = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
+    sums = wallet_sums(user_id=g.u.id)
+    month_sums = wallet_sums(user_id=g.u.id, since=month_start, until=month_end)
     rows = sorted(Wallet.query.filter_by(user_id=g.u.id, archived=False).all(), key=lambda w: (w.kind != "cash", w.id))
     wallets = [wallet_json(w, sums, month_sums) for w in rows]
     cash = sum(w["balance"] for w in wallets if w["kind"] == "cash")
@@ -3229,7 +3239,11 @@ def wallet_detail(i):
             setattr(wallet, key, value)
         db.session.commit()
         return jsonify(ok=1)
-    out = wallet_json(wallet, wallet_sums(), wallet_sums(app_today().replace(day=1)))
+    today = app_today()
+    month_start = today.replace(day=1)
+    month_end = date(today.year + (today.month == 12), today.month % 12 + 1, 1)
+    out = wallet_json(wallet, wallet_sums(user_id=g.u.id),
+                      wallet_sums(user_id=g.u.id, since=month_start, until=month_end))
     members = {u.id: u.name for u in User.query.filter_by(family_id=g.f.id)}
     rows = Tx.query.filter_by(user_id=g.u.id, wallet_id=wallet.id).order_by(Tx.date.desc(), Tx.id.desc()).limit(30)
     out["transactions"] = [tx_row(r, members, {wallet.id: wallet.name}) for r in rows]
@@ -3282,7 +3296,7 @@ def wallet_adjust(i):
     reason = d.get("reason") if isinstance(d.get("reason"), str) else ""
     if not reason.strip():
         return err("Enter a reason for this adjustment")
-    current = wallet_json(wallet, wallet_sums(), {})["balance"]
+    current = wallet_json(wallet, wallet_sums(user_id=g.u.id), {})["balance"]
     desired = -target if is_credit(wallet) else target
     adjustment_date = pdate(d.get("date"))
     db.session.add(WalletAdjustment(family_id=g.f.id, user_id=g.u.id, wallet_id=wallet.id,
